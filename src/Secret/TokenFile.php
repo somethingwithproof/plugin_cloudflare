@@ -19,7 +19,9 @@
 
 namespace Somethingwithproof\Cloudflare\Secret;
 
+/** Token file component for plugin_cloudflare. */
 final class TokenFile {
+	/** @var int Max bytes. */
 	private const MAX_BYTES = 4096;
 
 	/**
@@ -39,7 +41,7 @@ final class TokenFile {
 			throw new SecretException(SecretException::FILE_INSECURE, $path);
 		}
 
-		if ($directory !== '' && !self::inside($path, $directory)) {
+		if ($directory !== '' && !self::isWithinDirectory($path, $directory)) {
 			throw new SecretException(SecretException::FILE_OUTSIDE, $path);
 		}
 
@@ -86,11 +88,23 @@ final class TokenFile {
 	}
 
 	/**
+	 * Verify that $path lies inside $directory without traversal segments.
+	 *
 	 * The parent is resolved, so a symlinked directory cannot lead out; the
 	 * file itself must not be a symlink, which read() checks next.
+	 *
+	 * @param string $path      Absolute token file path
+	 * @param string $directory Configured token directory root
+	 * @return bool
 	 */
-	private static function inside(string $path, string $directory): bool {
-		if (preg_match('#(^|/)\.\.?(/|\z)#', $path) === 1 || substr($path, -1) === '/') {
+	public static function isWithinDirectory(string $path, string $directory): bool {
+		if (
+			$path === ''
+			|| $path[0] !== '/'
+			|| strpos($path, "\0") !== false
+			|| preg_match('#(^|/)\.\.?(/|\z)#', $path) === 1
+			|| substr($path, -1) === '/'
+		) {
 			return false;
 		}
 

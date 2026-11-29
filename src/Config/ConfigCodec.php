@@ -57,14 +57,18 @@ final class ConfigCodec {
 		self::assertNoRawSecrets($document);
 
 		if ($format === self::FORMAT_YAML) {
-			return self::writeYaml($document, 0) . "\n";
+			$encoded = self::writeYaml($document, 0) . "\n";
+		} elseif ($format === self::FORMAT_XML) {
+			$encoded = self::writeXml($document);
+		} else {
+			throw new InvalidArgumentException('Unsupported format: ' . $format);
 		}
 
-		if ($format === self::FORMAT_XML) {
-			return self::writeXml($document);
+		if (strlen($encoded) > self::MAX_BYTES) {
+			throw new InvalidArgumentException('Encoded configuration exceeds maximum size limit');
 		}
 
-		throw new InvalidArgumentException('Unsupported format: ' . $format);
+		return $encoded;
 	}
 
 	/**
@@ -95,7 +99,10 @@ final class ConfigCodec {
 	 */
 	public static function assertNoRawSecrets($value, string $path = 'root'): void {
 		if (is_string($value)) {
-			if (preg_match('/^(?:cfut_|cfat_)[A-Za-z0-9_-]{16,}/', $value) === 1 || strpos($value, 'v1:') === 0) {
+			if (
+				preg_match('/(?:^|[^A-Za-z0-9_-])(?:cfut_|cfat_)[A-Za-z0-9_-]{16,}/', $value) === 1
+				|| strpos($value, 'v1:') === 0
+			) {
 				throw new InvalidArgumentException('Raw token or vault ciphertext is forbidden at ' . $path . '; use a secret reference (vault:<id> or file:<path>)');
 			}
 
@@ -104,7 +111,7 @@ final class ConfigCodec {
 
 		if (is_array($value)) {
 			foreach ($value as $k => $v) {
-				if (is_string($k) && in_array($k, array('token', 'api_token', 'token_ciphertext', 'secret_key'), true)) {
+				if (is_string($k) && in_array(strtolower($k), array('token', 'api_token', 'token_ciphertext', 'secret_key', 'authorization'), true)) {
 					throw new InvalidArgumentException('Forbidden raw secret key "' . $k . '" at ' . $path);
 				}
 
@@ -173,7 +180,12 @@ final class ConfigCodec {
 
 		$str = (string) $value;
 		if ($str === '' || preg_match('/^[A-Za-z0-9_.\/:@-]+$/', $str) !== 1 || in_array(strtolower($str), array('true', 'false', 'null', 'yes', 'no', 'on', 'off'), true) || is_numeric($str)) {
-			return json_encode($str, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+			$encoded = json_encode($str, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+			if (!is_string($encoded)) {
+				throw new InvalidArgumentException('Unable to encode YAML scalar string');
+			}
+
+			return $encoded;
 		}
 
 		return $str;
@@ -186,7 +198,16 @@ final class ConfigCodec {
 	 * @return string
 	 */
 	private static function yamlKey(string $key): string {
-		return preg_match('/^[A-Za-z0-9_-]+$/', $key) === 1 ? $key : json_encode($key);
+		if (preg_match('/^[A-Za-z0-9_-]+$/', $key) === 1) {
+			return $key;
+		}
+
+		$encoded = json_encode($key);
+		if (!is_string($encoded)) {
+			throw new InvalidArgumentException('Unable to encode YAML mapping key');
+		}
+
+		return $encoded;
 	}
 
 	/**
@@ -223,6 +244,10 @@ final class ConfigCodec {
 		$pos    = 0;
 		$parsed = self::parseYamlBlock($lines, $pos, $lines[0]['indent']);
 
+		if ($pos !== count($lines)) {
+			throw new InvalidArgumentException('Unexpected YAML indentation or unread content on line ' . $lines[$pos]['line']);
+		}
+
 		if (!is_array($parsed) || self::isList($parsed)) {
 			throw new InvalidArgumentException('Top-level YAML document must be a mapping');
 		}
@@ -256,8 +281,13 @@ final class ConfigCodec {
 				throw new InvalidArgumentException('Expected key: value on line ' . $entry['line']);
 			}
 
-			$key   = self::unquoteScalar(trim(substr($text, 0, $colon)));
-			$rest  = trim(substr($text, $colon + 1));
+			$key  = self::unquoteScalar(trim(substr($text, 0, $colon)), $entry['line']);
+			$rest = self::stripYamlComment(trim(substr($text, $colon + 1)), $entry['line']);
+
+			if (array_key_exists($key, $map)) {
+				throw new InvalidArgumentException('Duplicate YAML key "' . $key . '" on line ' . $entry['line']);
+			}
+
 			$pos++;
 
 			if ($rest === '') {
@@ -269,7 +299,7 @@ final class ConfigCodec {
 			} elseif ($rest === '[]') {
 				$map[$key] = array();
 			} else {
-				$map[$key] = self::parseYamlScalar($rest);
+				$map[$key] = self::parseYamlScalar($rest, $entry['line']);
 			}
 		}
 
@@ -292,10 +322,10 @@ final class ConfigCodec {
 				break;
 			}
 
-			$rest = $text === '-' ? '' : trim(substr($text, 2));
+			$rawRest = $text === '-' ? '' : trim(substr($text, 2));
 			$pos++;
 
-			if ($rest === '') {
+			if ($rawRest === '' || $rawRest[0] === '#') {
 				if ($pos < $count && $lines[$pos]['indent'] > $baseIndent) {
 					$list[] = self::parseYamlBlock($lines, $pos, $lines[$pos]['indent']);
 				} else {
@@ -304,15 +334,10 @@ final class ConfigCodec {
 				continue;
 			}
 
-			if ($rest === '[]') {
-				$list[] = array();
-				continue;
-			}
-
-			$colon = self::findKeyColon($rest);
+			$colon = self::findKeyColon($rawRest);
 			if ($colon !== false) {
-				$itemKey  = self::unquoteScalar(trim(substr($rest, 0, $colon)));
-				$itemRest = trim(substr($rest, $colon + 1));
+				$itemKey  = self::unquoteScalar(trim(substr($rawRest, 0, $colon)), $entry['line']);
+				$itemRest = self::stripYamlComment(trim(substr($rawRest, $colon + 1)), $entry['line']);
 				$item     = array();
 
 				if ($itemRest === '') {
@@ -324,19 +349,30 @@ final class ConfigCodec {
 				} elseif ($itemRest === '[]') {
 					$item[$itemKey] = array();
 				} else {
-					$item[$itemKey] = self::parseYamlScalar($itemRest);
+					$item[$itemKey] = self::parseYamlScalar($itemRest, $entry['line']);
 				}
 
 				if ($pos < $count && $lines[$pos]['indent'] === $baseIndent + 2 && strpos($lines[$pos]['text'], '- ') !== 0) {
 					$more = self::parseYamlBlock($lines, $pos, $baseIndent + 2);
-					$item = array_merge($item, $more);
+					foreach ($more as $moreKey => $moreVal) {
+						if (array_key_exists($moreKey, $item)) {
+							throw new InvalidArgumentException('Duplicate YAML key "' . (string) $moreKey . '" in list item starting on line ' . $entry['line']);
+						}
+						$item[$moreKey] = $moreVal;
+					}
 				}
 
 				$list[] = $item;
 				continue;
 			}
 
-			$list[] = self::parseYamlScalar($rest);
+			$rest = self::stripYamlComment($rawRest, $entry['line']);
+			if ($rest === '[]') {
+				$list[] = array();
+				continue;
+			}
+
+			$list[] = self::parseYamlScalar($rest, $entry['line']);
 		}
 
 		return $list;
@@ -358,6 +394,10 @@ final class ConfigCodec {
 					continue;
 				}
 				if ($ch === $quoteCh) {
+					if ($quoteCh === "'" && $i + 1 < $len && $text[$i + 1] === "'") {
+						$i++;
+						continue;
+					}
 					$inQuote = false;
 				}
 				continue;
@@ -369,6 +409,10 @@ final class ConfigCodec {
 				continue;
 			}
 
+			if ($ch === '#' && ($i === 0 || $text[$i - 1] === ' ')) {
+				break;
+			}
+
 			if ($ch === ':' && ($i + 1 === $len || $text[$i + 1] === ' ')) {
 				return $i;
 			}
@@ -378,20 +422,107 @@ final class ConfigCodec {
 	}
 
 	/**
+	 * Strip trailing YAML comments outside single- and double-quoted scalars
+	 * while preserving '#' characters inside quoted strings.
+	 *
+	 * @param string $raw  Trimmed scalar token or value expression
+	 * @param int    $line Source line number for error reporting
+	 * @return string
+	 */
+	private static function stripYamlComment(string $raw, int $line): string {
+		if ($raw === '') {
+			return '';
+		}
+
+		$len = strlen($raw);
+
+		if ($raw[0] === '"') {
+			for ($i = 1; $i < $len; $i++) {
+				if ($raw[$i] === '\\') {
+					$i++;
+					continue;
+				}
+				if ($raw[$i] === '"') {
+					$after = substr($raw, $i + 1);
+					if ($after === '') {
+						return $raw;
+					}
+					if ($after[0] === ' ') {
+						$trimmedAfter = ltrim($after, ' ');
+						if ($trimmedAfter === '' || $trimmedAfter[0] === '#') {
+							return substr($raw, 0, $i + 1);
+						}
+					}
+					throw new InvalidArgumentException('Unexpected trailing content after quoted YAML scalar on line ' . $line);
+				}
+			}
+
+			throw new InvalidArgumentException('Unterminated double-quoted YAML scalar on line ' . $line);
+		}
+
+		if ($raw[0] === "'") {
+			for ($i = 1; $i < $len; $i++) {
+				if ($raw[$i] === "'") {
+					if ($i + 1 < $len && $raw[$i + 1] === "'") {
+						$i++;
+						continue;
+					}
+					$after = substr($raw, $i + 1);
+					if ($after === '') {
+						return $raw;
+					}
+					if ($after[0] === ' ') {
+						$trimmedAfter = ltrim($after, ' ');
+						if ($trimmedAfter === '' || $trimmedAfter[0] === '#') {
+							return substr($raw, 0, $i + 1);
+						}
+					}
+					throw new InvalidArgumentException('Unexpected trailing content after quoted YAML scalar on line ' . $line);
+				}
+			}
+
+			throw new InvalidArgumentException('Unterminated single-quoted YAML scalar on line ' . $line);
+		}
+
+		if ($raw[0] === '#') {
+			return '';
+		}
+
+		for ($i = 1; $i < $len; $i++) {
+			if ($raw[$i] === '#' && $raw[$i - 1] === ' ') {
+				return rtrim(substr($raw, 0, $i), ' ');
+			}
+		}
+
+		return $raw;
+	}
+
+	/**
 	 * Unquote scalar.
 	 *
 	 * @param string $raw
+	 * @param int    $line
 	 * @return string
 	 */
-	private static function unquoteScalar(string $raw): string {
+	private static function unquoteScalar(string $raw, int $line = 0): string {
 		$len = strlen($raw);
-		if ($len >= 2 && $raw[0] === '"' && $raw[$len - 1] === '"') {
+		if ($len >= 1 && $raw[0] === '"') {
+			if ($len < 2 || $raw[$len - 1] !== '"') {
+				throw new InvalidArgumentException('Unterminated double-quoted YAML scalar on line ' . $line);
+			}
 			$decoded = json_decode($raw, true);
+			if (!is_string($decoded)) {
+				throw new InvalidArgumentException('Invalid double-quoted YAML escape sequence on line ' . $line);
+			}
 
-			return is_string($decoded) ? $decoded : substr($raw, 1, -1);
+			return $decoded;
 		}
 
-		if ($len >= 2 && $raw[0] === "'" && $raw[$len - 1] === "'") {
+		if ($len >= 1 && $raw[0] === "'") {
+			if ($len < 2 || $raw[$len - 1] !== "'") {
+				throw new InvalidArgumentException('Unterminated single-quoted YAML scalar on line ' . $line);
+			}
+
 			return str_replace("''", "'", substr($raw, 1, -1));
 		}
 
@@ -401,10 +532,10 @@ final class ConfigCodec {
 	/**
 	 * @return mixed
 	 */
-	private static function parseYamlScalar(string $raw) {
+	private static function parseYamlScalar(string $raw, int $line = 0) {
 		$len = strlen($raw);
-		if ($len >= 2 && (($raw[0] === '"' && $raw[$len - 1] === '"') || ($raw[0] === "'" && $raw[$len - 1] === "'"))) {
-			return self::unquoteScalar($raw);
+		if ($len >= 1 && ($raw[0] === '"' || $raw[0] === "'")) {
+			return self::unquoteScalar($raw, $line);
 		}
 
 		$lower = strtolower($raw);
@@ -489,6 +620,10 @@ final class ConfigCodec {
 	 * @return array<string, mixed>
 	 */
 	private static function parseXml(string $content): array {
+		if (trim($content) === '') {
+			throw new InvalidArgumentException('Invalid XML cloudflare_config document');
+		}
+
 		if (stripos($content, '<!DOCTYPE') !== false || stripos($content, '<!ENTITY') !== false) {
 			throw new InvalidArgumentException('XML DOCTYPE and ENTITY declarations are not permitted');
 		}
@@ -530,13 +665,29 @@ final class ConfigCodec {
 			return null;
 		}
 		if ($type === 'bool') {
-			return $el->textContent === 'true';
+			if ($el->textContent === 'true') {
+				return true;
+			}
+			if ($el->textContent === 'false') {
+				return false;
+			}
+			throw new InvalidArgumentException('Invalid XML boolean value for "' . $el->tagName . '"');
 		}
 		if ($type === 'int') {
-			return (int) $el->textContent;
+			$raw = $el->textContent;
+			if (preg_match('/^-?[0-9]+\z/', $raw) !== 1 || filter_var($raw, FILTER_VALIDATE_INT) === false) {
+				throw new InvalidArgumentException('Invalid XML integer value for "' . $el->tagName . '"');
+			}
+
+			return (int) $raw;
 		}
 		if ($type === 'float') {
-			return (float) $el->textContent;
+			$raw = $el->textContent;
+			if ($raw === '' || trim($raw) !== $raw || !is_numeric($raw) || !is_finite((float) $raw)) {
+				throw new InvalidArgumentException('Invalid XML float value for "' . $el->tagName . '"');
+			}
+
+			return (float) $raw;
 		}
 		if ($type === 'string') {
 			return $el->textContent;
@@ -560,6 +711,9 @@ final class ConfigCodec {
 
 		$map = array();
 		foreach ($children as $child) {
+			if (array_key_exists($child->tagName, $map)) {
+				throw new InvalidArgumentException('Duplicate XML element "' . $child->tagName . '"');
+			}
 			$map[$child->tagName] = self::readXmlNode($child, $depth + 1);
 		}
 

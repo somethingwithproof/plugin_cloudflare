@@ -27,6 +27,7 @@ use Somethingwithproof\Cloudflare\Support\Ids;
 use Somethingwithproof\Cloudflare\Support\Redactor;
 use DateTimeImmutable;
 use Exception;
+use JsonException;
 
 /** Cloudflare client component for plugin_cloudflare. */
 final class CloudflareClient {
@@ -332,7 +333,11 @@ final class CloudflareClient {
 			throw new ApiException(ErrorClass::CONFIG);
 		}
 
-		$body = json_encode(array('query' => $query, 'variables' => $variables), JSON_THROW_ON_ERROR);
+		try {
+			$body = json_encode(array('query' => $query, 'variables' => $variables), JSON_THROW_ON_ERROR);
+		} catch (JsonException $e) {
+			throw new ApiException(ErrorClass::CONFIG, null, array(), 'unable to encode GraphQL request');
+		}
 
 		return $this->retry->run(function () use ($body, $token): array {
 			try {

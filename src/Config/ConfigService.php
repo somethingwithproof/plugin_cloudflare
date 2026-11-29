@@ -22,10 +22,12 @@ namespace Somethingwithproof\Cloudflare\Config;
 use Somethingwithproof\Cloudflare\Account\AccountRepository;
 use Somethingwithproof\Cloudflare\Discovery\TunnelRepository;
 use Somethingwithproof\Cloudflare\Metrics\MetricMappingRepository;
+use Somethingwithproof\Cloudflare\Secret\TokenFile;
 use Somethingwithproof\Cloudflare\Storage\Database;
 use Somethingwithproof\Cloudflare\Support\Clock;
 use Somethingwithproof\Cloudflare\Support\Ids;
 use InvalidArgumentException;
+use RuntimeException;
 
 /**
  * Configuration-as-Code export, validate, plan, and confirmed apply service
@@ -33,6 +35,8 @@ use InvalidArgumentException;
  *
  * Exports accounts using TokenVault secret references (vault:<cf_account_id>
  * or file:<path>) and NEVER exports raw API tokens or raw ciphertexts.
+ * Accounts are managed declaratively; zones, tunnels, and metric_mappings are
+ * export-only inventory snapshots accepted unchanged on round-trip imports.
  */
 final class ConfigService {
 	/** @var Database */
@@ -47,26 +51,32 @@ final class ConfigService {
 	/** @var Clock */
 	private $clock;
 
+	/** @var string Configured token directory confinement ('' disables confinement). */
+	private $tokenDirectory;
+
 	/**
 	 * Initialize ConfigService.
 	 *
-	 * @param Database $db
-	 * @param AccountRepository $accounts
-	 * @param TunnelRepository $tunnels
+	 * @param Database                $db
+	 * @param AccountRepository       $accounts
+	 * @param TunnelRepository        $tunnels
 	 * @param MetricMappingRepository $mappings
-	 * @param Clock $clock
+	 * @param Clock                   $clock
+	 * @param string                  $tokenDirectory
 	 */
 	public function __construct(
 		Database $db,
 		AccountRepository $accounts,
 		TunnelRepository $tunnels,
 		MetricMappingRepository $mappings,
-		Clock $clock
+		Clock $clock,
+		string $tokenDirectory = ''
 	) {
-		$this->db       = $db;
-		$this->accounts = $accounts;
-		$this->mappings = $mappings;
-		$this->clock    = $clock;
+		$this->db             = $db;
+		$this->accounts       = $accounts;
+		$this->mappings       = $mappings;
+		$this->clock          = $clock;
+		$this->tokenDirectory = trim($tokenDirectory);
 		unset($tunnels);
 	}
 
@@ -193,6 +203,26 @@ final class ConfigService {
 			);
 		}
 
+		$liveExport        = $this->exportData();
+		$exportOnlyErrors  = array();
+
+		foreach (array('zones', 'tunnels', 'metric_mappings') as $section) {
+			if (array_key_exists($section, $checked['data']) && $checked['data'][$section] !== $liveExport[$section]) {
+				$exportOnlyErrors[] = 'Section "' . $section . '" is export-only and cannot be modified via CasC apply';
+			}
+		}
+
+		if ($exportOnlyErrors !== array()) {
+			return array(
+				'valid'     => false,
+				'plan_hash' => '',
+				'empty'     => true,
+				'errors'    => $exportOnlyErrors,
+				'changes'   => array(),
+				'lines'     => array(),
+			);
+		}
+
 		$existingByCfId = array();
 		foreach ($this->accounts->all() as $account) {
 			$existingByCfId[$account->cfAccountId()] = $account;
@@ -209,10 +239,10 @@ final class ConfigService {
 
 			$cfId      = (string) $entry['cf_account_id'];
 			$name      = (string) $entry['name'];
-			$enabled   = !empty($entry['enabled']);
-			$tunnels   = !empty($entry['collect_tunnels']);
-			$analytics = !empty($entry['collect_analytics']);
-			$graphs    = !empty($entry['create_graphs']);
+			$enabled   = array_key_exists('enabled', $entry) ? (bool) $entry['enabled'] : true;
+			$tunnels   = array_key_exists('collect_tunnels', $entry) ? (bool) $entry['collect_tunnels'] : true;
+			$analytics = array_key_exists('collect_analytics', $entry) ? (bool) $entry['collect_analytics'] : false;
+			$graphs    = array_key_exists('create_graphs', $entry) ? (bool) $entry['create_graphs'] : false;
 			$interval  = (int) $entry['discovery_interval'];
 			$tokenRef  = (string) $entry['token_ref'];
 
@@ -234,8 +264,12 @@ final class ConfigService {
 				continue;
 			}
 
-			$current = $existingByCfId[$cfId];
-			$diff    = array();
+			$current    = $existingByCfId[$cfId];
+			$material   = $this->accounts->tokenMaterial($current->id());
+			$currentRef = $material['source'] === 'file'
+				? 'file:' . (string) ($material['file'] ?? '')
+				: 'vault:' . $current->cfAccountId();
+			$diff       = array();
 
 			if ($current->name() !== $name) {
 				$diff['name'] = $name;
@@ -255,6 +289,9 @@ final class ConfigService {
 			if ($current->discoveryInterval() !== $interval) {
 				$diff['discovery_interval'] = $interval;
 			}
+			if ($currentRef !== $tokenRef) {
+				$diff['token_ref'] = $tokenRef;
+			}
 
 			if ($diff !== array()) {
 				$changes[] = array(
@@ -262,12 +299,34 @@ final class ConfigService {
 					'id'            => $current->id(),
 					'cf_account_id' => $cfId,
 					'fields'        => $diff,
+					'expected'      => array(
+						'name'               => $current->name(),
+						'enabled'            => $current->isEnabled() ? 1 : 0,
+						'collect_tunnels'    => $current->collectsTunnels() ? 1 : 0,
+						'collect_analytics'  => $current->collectsAnalytics() ? 1 : 0,
+						'create_graphs'      => $current->createsGraphs() ? 1 : 0,
+						'discovery_interval' => $current->discoveryInterval(),
+						'token_source'       => $material['source'],
+						'token_file'         => $material['file'],
+					),
 				);
 				$lines[] = sprintf('~ account %s (%s): %s', $name, $cfId, implode(', ', array_keys($diff)));
 			}
 		}
 
-		$hash = hash('sha256', (string) json_encode($changes));
+		$encodedChanges = json_encode($changes);
+		if (!is_string($encodedChanges)) {
+			return array(
+				'valid'     => false,
+				'plan_hash' => '',
+				'empty'     => true,
+				'errors'    => array('Unable to encode configuration plan for confirmation hashing'),
+				'changes'   => array(),
+				'lines'     => array(),
+			);
+		}
+
+		$hash = hash('sha256', $encodedChanges);
 
 		return array(
 			'valid'     => true,
@@ -306,38 +365,73 @@ final class ConfigService {
 
 		$now = $this->clock->now();
 
-		$this->db->transactional(function () use ($plan, $now): void {
-			foreach ($plan['changes'] as $change) {
-				if ($change['op'] === 'create_account') {
-					$ref    = (string) $change['token_ref'];
-					$source = strpos($ref, 'file:') === 0 ? 'file' : 'vault';
-					$file   = $source === 'file' ? substr($ref, 5) : null;
+		try {
+			$this->db->transactional(function () use ($plan, $now): void {
+				foreach ($plan['changes'] as $change) {
+					if ($change['op'] === 'create_account') {
+						$cfId     = (string) $change['cf_account_id'];
+						$existing = $this->db->fetchCell(
+							'SELECT id FROM plugin_cloudflare_accounts WHERE cf_account_id = ?',
+							array($cfId)
+						);
+						if ($existing !== null) {
+							throw new RuntimeException('Account ' . $cfId . ' already exists; re-run plan');
+						}
 
-					$this->accounts->insert(array(
-						'cf_account_id'      => (string) $change['cf_account_id'],
-						'name'               => (string) $change['name'],
-						'token_source'       => $source,
-						'token_ciphertext'   => null,
-						'token_file'         => $file !== '' ? $file : null,
-						'enabled'            => !empty($change['enabled']) ? 1 : 0,
-						'status'             => 'unverified',
-						'status_message'     => '',
-						'collect_tunnels'    => !empty($change['collect_tunnels']) ? 1 : 0,
-						'collect_analytics'  => !empty($change['collect_analytics']) ? 1 : 0,
-						'create_graphs'      => !empty($change['create_graphs']) ? 1 : 0,
-						'discovery_interval' => (int) $change['discovery_interval'],
-						'created_at'         => $now,
-						'updated_at'         => $now,
-					));
-				} elseif ($change['op'] === 'update_account') {
-					$update = array('updated_at' => $now);
-					foreach ($change['fields'] as $field => $val) {
-						$update[$field] = is_bool($val) ? ($val ? 1 : 0) : $val;
+						$ref    = (string) $change['token_ref'];
+						$source = strpos($ref, 'file:') === 0 ? 'file' : 'vault';
+						$file   = $source === 'file' ? substr($ref, 5) : null;
+
+						$this->accounts->insert(array(
+							'cf_account_id'      => $cfId,
+							'name'               => (string) $change['name'],
+							'token_source'       => $source,
+							'token_ciphertext'   => null,
+							'token_file'         => $file !== '' ? $file : null,
+							'enabled'            => !empty($change['enabled']) ? 1 : 0,
+							'status'             => 'unverified',
+							'status_message'     => '',
+							'collect_tunnels'    => !empty($change['collect_tunnels']) ? 1 : 0,
+							'collect_analytics'  => !empty($change['collect_analytics']) ? 1 : 0,
+							'create_graphs'      => !empty($change['create_graphs']) ? 1 : 0,
+							'discovery_interval' => (int) $change['discovery_interval'],
+							'created_at'         => $now,
+							'updated_at'         => $now,
+						));
+					} elseif ($change['op'] === 'update_account') {
+						$update = array('updated_at' => $now);
+						foreach ($change['fields'] as $field => $val) {
+							if ($field === 'token_ref') {
+								$ref                        = (string) $val;
+								$source                     = strpos($ref, 'file:') === 0 ? 'file' : 'vault';
+								$file                       = $source === 'file' ? substr($ref, 5) : null;
+								$update['token_source']     = $source;
+								$update['token_file']       = $file !== '' ? $file : null;
+								$update['token_ciphertext'] = null;
+								$update['status']           = 'unverified';
+								$update['status_message']   = '';
+								continue;
+							}
+							$update[$field] = is_bool($val) ? ($val ? 1 : 0) : $val;
+						}
+
+						/** @var array<string, scalar|null> $expected */
+						$expected = isset($change['expected']) && is_array($change['expected']) ? $change['expected'] : array();
+						$updated  = $this->accounts->updateIfMatches((int) $change['id'], $update, $expected);
+						if (!$updated) {
+							throw new RuntimeException('Account ' . (string) $change['cf_account_id'] . ' changed since plan was computed; re-run plan');
+						}
 					}
-					$this->accounts->update((int) $change['id'], $update);
 				}
-			}
-		});
+			});
+		} catch (RuntimeException $e) {
+			return array(
+				'applied'   => false,
+				'plan_hash' => $plan['plan_hash'],
+				'errors'    => array($e->getMessage()),
+				'lines'     => array(),
+			);
+		}
 
 		return array(
 			'applied'   => true,
@@ -354,7 +448,7 @@ final class ConfigService {
 	private function validateDocument(array $data): array {
 		$errors = array();
 
-		if (!isset($data['schema_version']) || (int) $data['schema_version'] !== ConfigCodec::SCHEMA_VERSION) {
+		if (!isset($data['schema_version']) || !is_int($data['schema_version']) || $data['schema_version'] !== ConfigCodec::SCHEMA_VERSION) {
 			$errors[] = 'Unsupported or missing schema_version (expected ' . ConfigCodec::SCHEMA_VERSION . ')';
 		}
 
@@ -385,9 +479,16 @@ final class ConfigService {
 						$seen[$cfId] = true;
 					}
 
-					$name = isset($entry['name']) && is_string($entry['name']) ? trim($entry['name']) : '';
-					if ($name === '' || strlen($name) > 128) {
-						$errors[] = 'accounts[' . $idx . '].name must be 1..128 characters';
+					$rawName = isset($entry['name']) && is_string($entry['name']) ? $entry['name'] : '';
+					$name    = trim($rawName);
+					if ($name === '' || strlen($name) > 128 || preg_match('//u', $rawName) !== 1) {
+						$errors[] = 'accounts[' . $idx . '].name must be 1..128 valid UTF-8 characters';
+					}
+
+					foreach (array('enabled', 'collect_tunnels', 'collect_analytics', 'create_graphs') as $flag) {
+						if (array_key_exists($flag, $entry) && !is_bool($entry[$flag])) {
+							$errors[] = 'accounts[' . $idx . '].' . $flag . ' must be a boolean';
+						}
 					}
 
 					$interval = isset($entry['discovery_interval']) && is_int($entry['discovery_interval']) ? $entry['discovery_interval'] : -1;
@@ -396,8 +497,10 @@ final class ConfigService {
 					}
 
 					$ref = isset($entry['token_ref']) && is_string($entry['token_ref']) ? $entry['token_ref'] : '';
-					if (!self::isValidSecretRef($ref)) {
-						$errors[] = 'accounts[' . $idx . '].token_ref must use vault:<account_id> or file:<absolute_path>';
+					if (preg_match('//u', $ref) !== 1 || !$this->isValidSecretRef($ref, $cfId)) {
+						$errors[] = $this->tokenDirectory !== ''
+							? 'accounts[' . $idx . '].token_ref must use vault:<account_id> or file:<path inside configured token directory>'
+							: 'accounts[' . $idx . '].token_ref must use vault:<account_id> or file:<absolute_path>';
 					}
 				}
 			}
@@ -407,20 +510,41 @@ final class ConfigService {
 	}
 
 	/**
-	 * Is valid secret ref.
+	 * Validate a secret reference (vault:<cf_account_id> or file:<absolute_path>),
+	 * enforcing the configured token directory boundary when set.
 	 *
 	 * @param string $ref
+	 * @param string $expectedCfAccountId
 	 * @return bool
 	 */
-	private static function isValidSecretRef(string $ref): bool {
+	private function isValidSecretRef(string $ref, string $expectedCfAccountId = ''): bool {
 		if (strpos($ref, 'vault:') === 0) {
-			return Ids::isAccountId(substr($ref, 6));
+			$refId = substr($ref, 6);
+			if (!Ids::isAccountId($refId)) {
+				return false;
+			}
+
+			return $expectedCfAccountId === '' || $refId === $expectedCfAccountId;
 		}
 
 		if (strpos($ref, 'file:') === 0) {
 			$path = substr($ref, 5);
+			if (
+				$path === ''
+				|| $path[0] !== '/'
+				|| strpos($path, "\0") !== false
+				|| preg_match('#(^|/)\.\.?(/|\z)#', $path) === 1
+				|| substr($path, -1) === '/'
+				|| is_link($path)
+			) {
+				return false;
+			}
 
-			return $path !== '' && $path[0] === '/' && strpos($path, "\0") === false && strpos($path, '..') === false;
+			if ($this->tokenDirectory !== '') {
+				return TokenFile::isWithinDirectory($path, $this->tokenDirectory);
+			}
+
+			return true;
 		}
 
 		return false;

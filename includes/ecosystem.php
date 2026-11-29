@@ -47,7 +47,8 @@ function cloudflare_config_service() : ConfigService {
 		new AccountRepository($db),
 		new TunnelRepository($db),
 		new MetricMappingRepository($db),
-		new SystemClock()
+		new SystemClock(),
+		cloudflare_token_directory()
 	);
 }
 
@@ -254,8 +255,9 @@ function cloudflare_api_register_resources($resources = array()) : array {
 }
 
 /**
- * replicate_out hook: sync non-secret Cloudflare metadata tables to remote
- * data collectors, excluding raw vault key material and token ciphertexts.
+ * replicate_out hook: sync non-secret Cloudflare metadata tables for file-backed
+ * accounts to remote data collectors, excluding vault-backed accounts, raw vault
+ * key material, and token ciphertexts.
  *
  * @param  mixed $data
  * @return mixed

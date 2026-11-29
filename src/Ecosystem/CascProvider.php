@@ -27,8 +27,9 @@ use Somethingwithproof\Cloudflare\Config\ConfigService;
  * Registers the Cloudflare CasC provider through casc_register_providers.
  *
  * Bridges directly to ConfigService so accounts (using vault/file secret
- * references), zones, tunnels, and metric mappings export, validate, plan,
- * and apply cleanly without ever exposing raw tokens.
+ * references) export, validate, plan, and apply cleanly without ever exposing
+ * raw tokens. Zones, tunnels, and metric mappings are export-only inventory
+ * snapshots accepted unchanged on round-trip imports.
  */
 final class CascProvider {
 	/** @var string Slug. */

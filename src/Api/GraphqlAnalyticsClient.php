@@ -20,7 +20,9 @@
 namespace Somethingwithproof\Cloudflare\Api;
 
 use Somethingwithproof\Cloudflare\Metrics\EnterpriseMetrics;
+use Somethingwithproof\Cloudflare\Support\Clock;
 use Somethingwithproof\Cloudflare\Support\Ids;
+use Somethingwithproof\Cloudflare\Support\SystemClock;
 
 /**
  * Strictly read-only, allowlisted Cloudflare GraphQL analytics client.
@@ -49,7 +51,7 @@ final class GraphqlAnalyticsClient {
 		self::QUERY_ZONE_SETTINGS      => 'query($zone: string!) { viewer { zones(filter: {zoneTag: $zone}) { settings { httpRequestsAdaptiveGroups { enabled maxDuration notOlderThan maxPageSize maxNumberOfFields } } } } }',
 		self::QUERY_ZONE_HTTP_METRICS  => 'query($zone: string!, $start: Time!, $end: Time!) { viewer { zones(filter: {zoneTag: $zone}) { total: httpRequestsAdaptiveGroups(limit: 1, filter: {datetime_geq: $start, datetime_lt: $end, requestSource: "eyeball"}) { count sum { edgeResponseBytes } avg { sampleInterval edgeTimeToFirstByteMs originResponseDurationMs } quantiles { edgeTimeToFirstByteMsP95 originResponseDurationMsP95 } } cached: httpRequestsAdaptiveGroups(limit: 1, filter: {datetime_geq: $start, datetime_lt: $end, requestSource: "eyeball", cacheStatus: "hit"}) { count sum { edgeResponseBytes } } errors4xx: httpRequestsAdaptiveGroups(limit: 1, filter: {datetime_geq: $start, datetime_lt: $end, requestSource: "eyeball", edgeResponseStatus_geq: 400, edgeResponseStatus_lt: 500}) { count } errors: httpRequestsAdaptiveGroups(limit: 1, filter: {datetime_geq: $start, datetime_lt: $end, requestSource: "eyeball", edgeResponseStatus_geq: 500, edgeResponseStatus_lt: 600}) { count } } } }',
 		self::QUERY_ZONE_EDGE_LATENCY  => 'query($zone: string!, $start: Time!, $end: Time!) { viewer { zones(filter: {zoneTag: $zone}) { latency: httpRequestsAdaptiveGroups(limit: 1, filter: {datetime_geq: $start, datetime_lt: $end, requestSource: "eyeball"}) { count avg { edgeTimeToFirstByteMs originResponseDurationMs } quantiles { edgeTimeToFirstByteMsP95 originResponseDurationMsP95 } } } } }',
-		self::QUERY_TUNNEL_ANALYTICS   => 'query($account: string!, $tunnel: string!, $start: Time!, $end: Time!) { viewer { accounts(filter: {accountTag: $account}) { total: httpRequestsAdaptiveGroups(limit: 1, filter: {datetime_geq: $start, datetime_lt: $end, edgeResponseStatus_geq: 100}) { count sum { edgeResponseBytes } avg { edgeTimeToFirstByteMs } } errors: httpRequestsAdaptiveGroups(limit: 1, filter: {datetime_geq: $start, datetime_lt: $end, edgeResponseStatus_geq: 500, edgeResponseStatus_lt: 600}) { count } } } }',
+		self::QUERY_TUNNEL_ANALYTICS   => 'query($account: string!, $tunnel: string!, $start: Time!, $end: Time!) { viewer { accounts(filter: {accountTag: $account}) { total: cloudflareTunnelsAnalyticsAdaptiveGroups(limit: 1, filter: {datetime_geq: $start, datetime_lt: $end, deviceID: $tunnel}) { count sum { bits egressBits } avg { bitRate } } } } }',
 		self::QUERY_ZONE_WAF_EVENTS    => 'query($zone: string!, $start: Time!, $end: Time!) { viewer { zones(filter: {zoneTag: $zone}) { blocked: firewallEventsAdaptiveGroups(limit: 1, filter: {datetime_geq: $start, datetime_lt: $end, action: "block"}) { count } challenged: firewallEventsAdaptiveGroups(limit: 1, filter: {datetime_geq: $start, datetime_lt: $end, action_in: ["challenge", "js_challenge", "managed_challenge"]}) { count } } } }',
 		self::QUERY_ZONE_DNS_ANALYTICS => 'query($zone: string!, $start: Time!, $end: Time!) { viewer { zones(filter: {zoneTag: $zone}) { total: dnsAnalyticsAdaptiveGroups(limit: 1, filter: {datetime_geq: $start, datetime_lt: $end}) { count } nxdomain: dnsAnalyticsAdaptiveGroups(limit: 1, filter: {datetime_geq: $start, datetime_lt: $end, responseCode: "NXDOMAIN"}) { count } servfail: dnsAnalyticsAdaptiveGroups(limit: 1, filter: {datetime_geq: $start, datetime_lt: $end, responseCode: "SERVFAIL"}) { count } } } }',
 	);
@@ -57,13 +59,18 @@ final class GraphqlAnalyticsClient {
 	/** @var CloudflareClient */
 	private $client;
 
+	/** @var Clock */
+	private $clock;
+
 	/**
 	 * Initialize GraphqlAnalyticsClient.
 	 *
 	 * @param CloudflareClient $client
+	 * @param Clock|null       $clock
 	 */
-	public function __construct(CloudflareClient $client) {
+	public function __construct(CloudflareClient $client, ?Clock $clock = null) {
 		$this->client = $client;
+		$this->clock  = $clock ?? new SystemClock();
 	}
 
 	/**
@@ -125,11 +132,14 @@ final class GraphqlAnalyticsClient {
 		string $token,
 		int $start,
 		int $end,
-		callable $budget
+		callable $budget,
+		?int $now = null
 	): ?array {
 		if (!Ids::isAccountId($zoneTag) || $start < 0 || $end <= $start) {
 			throw new ApiException(ErrorClass::CONFIG, null, array(), 'invalid zone analytics window');
 		}
+
+		$referenceNow = $now !== null ? $now : $this->clock->now();
 
 		$budget();
 		$settingsData = $this->executeAllowlisted(self::QUERY_ZONE_SETTINGS, array('zone' => $zoneTag), $token);
@@ -145,6 +155,7 @@ final class GraphqlAnalyticsClient {
 			|| $settings['maxDuration'] < ($end - $start)
 			|| !is_int($settings['notOlderThan'] ?? null)
 			|| $settings['notOlderThan'] < ($end - $start + 120)
+			|| ($referenceNow - $start) > $settings['notOlderThan']
 			|| ($settings['maxPageSize'] ?? 0) < 1
 			|| ($settings['maxNumberOfFields'] ?? 0) < 4
 		) {
@@ -486,7 +497,7 @@ final class GraphqlAnalyticsClient {
 		int $now,
 		callable $budget
 	): EnterpriseMetrics {
-		$http = $this->collectZoneMetrics($zoneTag, $token, $start, $end, $budget);
+		$http = $this->collectZoneMetrics($zoneTag, $token, $start, $end, $budget, $now);
 		$waf  = $this->collectZoneWafMetrics($zoneTag, $token, $start, $end, $budget);
 		$dns  = $this->collectZoneDnsMetrics($zoneTag, $token, $start, $end, $budget);
 		$tls  = $this->collectZoneTlsExpiry($zoneTag, $token, $now, $budget);
@@ -508,15 +519,17 @@ final class GraphqlAnalyticsClient {
 	}
 
 	/**
-	 * Collect account-level tunnel analytics window (requests, error rate, edge latency).
+	 * Collect tunnel-scoped analytics window via cloudflareTunnelsAnalyticsAdaptiveGroups
+	 * (session count, total and egress traffic volume, and average bit rate).
 	 *
 	 * @param callable(): void $budget
 	 * @return array{
-	 *     requests: float,
+	 *     connections: float,
+	 *     bits: float,
+	 *     egress_bits: float,
 	 *     bytes: float,
-	 *     errors: float,
-	 *     error_rate_pct: ?float,
-	 *     edge_latency_avg_ms: ?float
+	 *     egress_bytes: float,
+	 *     bit_rate_avg: ?float
 	 * }
 	 */
 	public function collectTunnelMetrics(
@@ -549,34 +562,28 @@ final class GraphqlAnalyticsClient {
 			!is_array($accounts)
 			|| count($accounts) !== 1
 			|| !is_array($accounts[0]['total'] ?? null)
-			|| !is_array($accounts[0]['errors'] ?? null)
 			|| count($accounts[0]['total']) > 1
-			|| count($accounts[0]['errors']) > 1
 		) {
 			throw new ApiException(ErrorClass::MALFORMED, 200, array(), 'unexpected tunnel GraphQL analytics shape');
 		}
 
-		$total    = $accounts[0]['total'];
-		$errors   = $accounts[0]['errors'];
-		$requests = $total === array() ? 0.0 : self::nonNegativeFloat($total[0]['count'] ?? null);
-		$bytes    = $total === array() ? 0.0 : self::nonNegativeFloat($total[0]['sum']['edgeResponseBytes'] ?? null);
-		$errCount = $errors === array() ? 0.0 : self::nonNegativeFloat($errors[0]['count'] ?? null);
+		$total       = $accounts[0]['total'];
+		$connections = $total === array() ? 0.0 : self::nonNegativeFloat($total[0]['count'] ?? null);
+		$bits        = $total === array() ? 0.0 : self::nonNegativeFloat($total[0]['sum']['bits'] ?? null);
+		$egressBits  = $total === array() ? 0.0 : self::nonNegativeFloat($total[0]['sum']['egressBits'] ?? null);
 
-		if ($errCount > $requests) {
-			throw new ApiException(ErrorClass::MALFORMED, 200, array(), 'inconsistent tunnel analytics totals');
-		}
-
-		$avgLatency = null;
-		if ($total !== array() && isset($total[0]['avg']['edgeTimeToFirstByteMs'])) {
-			$avgLatency = self::nonNegativeFloat($total[0]['avg']['edgeTimeToFirstByteMs']);
+		$bitRateAvg = null;
+		if ($total !== array() && isset($total[0]['avg']['bitRate'])) {
+			$bitRateAvg = self::nonNegativeFloat($total[0]['avg']['bitRate']);
 		}
 
 		return array(
-			'requests'            => $requests,
-			'bytes'               => $bytes,
-			'errors'              => $errCount,
-			'error_rate_pct'      => $requests > 0.0 ? round(100.0 * $errCount / $requests, 4) : null,
-			'edge_latency_avg_ms' => $avgLatency,
+			'connections'  => $connections,
+			'bits'         => $bits,
+			'egress_bits'  => $egressBits,
+			'bytes'        => round($bits / 8.0, 4),
+			'egress_bytes' => round($egressBits / 8.0, 4),
+			'bit_rate_avg' => $bitRateAvg,
 		);
 	}
 

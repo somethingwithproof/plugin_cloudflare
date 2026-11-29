@@ -267,9 +267,11 @@ final class AnalyticsSummary {
 				$reqRate  = round($requests / $window, 4);
 				$byteRate = round($bytes / $window, 4);
 				$interval = (float) $row['sample_interval'];
-				$errorPct = $requests > 0.0 ? round(100.0 * $errors / $requests, 4) : 0.0;
+				$errorPct = $requests > 0.0 ? round(100.0 * $errors / $requests, 4) : null;
 
-				if ($errorPct >= $critErrorPct) {
+				if ($errorPct === null) {
+					$alertState = self::STATUS_UNKNOWN;
+				} elseif ($errorPct >= $critErrorPct) {
 					$alertState = self::STATUS_CRITICAL;
 				} elseif ($errorPct >= $warnErrorPct) {
 					$alertState = self::STATUS_DEGRADED;
@@ -344,49 +346,81 @@ final class AnalyticsSummary {
 
 		$breaches   = array();
 		$isCritical = false;
+		$evaluated  = 0;
 
 		$err5xx = $sample['error_5xx_pct'] ?? ($sample['error_rate_pct'] ?? null);
-		if ($err5xx !== null && $err5xx > $maxErrorPct) {
-			$breaches[] = sprintf('error_rate_pct %.2f%% > %.2f%%', $err5xx, $maxErrorPct);
-			$isCritical = true;
+		if ($err5xx !== null) {
+			$evaluated++;
+			if ($err5xx > $maxErrorPct) {
+				$breaches[] = sprintf('error_rate_pct %.2f%% > %.2f%%', $err5xx, $maxErrorPct);
+				$isCritical = true;
+			}
 		}
 
-		if (isset($sample['error_4xx_pct']) && $sample['error_4xx_pct'] > $max4xxPct) {
-			$breaches[] = sprintf('error_4xx_pct %.2f%% > %.2f%%', $sample['error_4xx_pct'], $max4xxPct);
+		if (isset($sample['error_4xx_pct'])) {
+			$evaluated++;
+			if ($sample['error_4xx_pct'] > $max4xxPct) {
+				$breaches[] = sprintf('error_4xx_pct %.2f%% > %.2f%%', $sample['error_4xx_pct'], $max4xxPct);
+			}
 		}
 
 		$latency = $sample['edge_latency_p95_ms'] ?? ($sample['edge_latency_avg_ms'] ?? null);
-		if ($latency !== null && $latency > $maxLatencyMs) {
-			$breaches[] = sprintf('edge_latency_ms %.1f ms > %.1f ms', $latency, $maxLatencyMs);
+		if ($latency !== null) {
+			$evaluated++;
+			if ($latency > $maxLatencyMs) {
+				$breaches[] = sprintf('edge_latency_ms %.1f ms > %.1f ms', $latency, $maxLatencyMs);
+			}
 		}
 
 		$originTtfb = $sample['origin_ttfb_p95_ms'] ?? ($sample['origin_ttfb_avg_ms'] ?? null);
-		if ($originTtfb !== null && $originTtfb > $maxOriginTtfbMs) {
-			$breaches[] = sprintf('origin_ttfb_ms %.1f ms > %.1f ms', $originTtfb, $maxOriginTtfbMs);
+		if ($originTtfb !== null) {
+			$evaluated++;
+			if ($originTtfb > $maxOriginTtfbMs) {
+				$breaches[] = sprintf('origin_ttfb_ms %.1f ms > %.1f ms', $originTtfb, $maxOriginTtfbMs);
+			}
 		}
 
-		if (isset($sample['cache_hit_requests_pct']) && $sample['cache_hit_requests_pct'] < $minCacheHitPct) {
-			$breaches[] = sprintf('cache_hit_requests_pct %.2f%% < %.2f%%', $sample['cache_hit_requests_pct'], $minCacheHitPct);
+		if (isset($sample['cache_hit_requests_pct'])) {
+			$evaluated++;
+			if ($sample['cache_hit_requests_pct'] < $minCacheHitPct) {
+				$breaches[] = sprintf('cache_hit_requests_pct %.2f%% < %.2f%%', $sample['cache_hit_requests_pct'], $minCacheHitPct);
+			}
 		}
 
-		if (isset($sample['cache_hit_bytes_pct']) && $sample['cache_hit_bytes_pct'] < $minCacheHitPct) {
-			$breaches[] = sprintf('cache_hit_bytes_pct %.2f%% < %.2f%%', $sample['cache_hit_bytes_pct'], $minCacheHitPct);
+		if (isset($sample['cache_hit_bytes_pct'])) {
+			$evaluated++;
+			if ($sample['cache_hit_bytes_pct'] < $minCacheHitPct) {
+				$breaches[] = sprintf('cache_hit_bytes_pct %.2f%% < %.2f%%', $sample['cache_hit_bytes_pct'], $minCacheHitPct);
+			}
 		}
 
-		if (isset($sample['waf_blocked_rate']) && $sample['waf_blocked_rate'] > $maxWafBlockedRate) {
-			$breaches[] = sprintf('waf_blocked_rate %.2f/s > %.2f/s', $sample['waf_blocked_rate'], $maxWafBlockedRate);
+		if (isset($sample['waf_blocked_rate'])) {
+			$evaluated++;
+			if ($sample['waf_blocked_rate'] > $maxWafBlockedRate) {
+				$breaches[] = sprintf('waf_blocked_rate %.2f/s > %.2f/s', $sample['waf_blocked_rate'], $maxWafBlockedRate);
+			}
 		}
 
-		if (isset($sample['dns_servfail_rate']) && $sample['dns_servfail_rate'] > $maxDnsServfailRate) {
-			$breaches[] = sprintf('dns_servfail_rate %.2f/s > %.2f/s', $sample['dns_servfail_rate'], $maxDnsServfailRate);
-			$isCritical = true;
-		}
-
-		if (isset($sample['tls_cert_expiry_days']) && $sample['tls_cert_expiry_days'] < $minTlsExpiryDays) {
-			$breaches[] = sprintf('tls_cert_expiry_days %.1f d < %.1f d', $sample['tls_cert_expiry_days'], $minTlsExpiryDays);
-			if ($sample['tls_cert_expiry_days'] < 7.0) {
+		if (isset($sample['dns_servfail_rate'])) {
+			$evaluated++;
+			if ($sample['dns_servfail_rate'] > $maxDnsServfailRate) {
+				$breaches[] = sprintf('dns_servfail_rate %.2f/s > %.2f/s', $sample['dns_servfail_rate'], $maxDnsServfailRate);
 				$isCritical = true;
 			}
+		}
+
+		if (isset($sample['tls_cert_expiry_days'])) {
+			$evaluated++;
+			if ($sample['tls_cert_expiry_days'] < $minTlsExpiryDays) {
+				$breaches[] = sprintf('tls_cert_expiry_days %.1f d < %.1f d', $sample['tls_cert_expiry_days'], $minTlsExpiryDays);
+				if ($sample['tls_cert_expiry_days'] < 7.0) {
+					$isCritical = true;
+				}
+			}
+		}
+
+		if ($evaluated === 0) {
+			return array('status' => self::STATUS_UNKNOWN, 'breaches' => array('no_measurable_metrics'));
 		}
 
 		if ($breaches === array()) {

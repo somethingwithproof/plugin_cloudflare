@@ -25,9 +25,13 @@ use Somethingwithproof\Cloudflare\Storage\Database;
  * Poller-scoped metadata replication for remote data collectors through the
  * replicate_out hook.
  *
- * Replicates non-secret metadata tables (accounts with token_ciphertext
- * stripped to NULL, tunnels, connectors, zones, resources, metric mappings).
- * Raw vault key files and raw API tokens are NEVER replicated.
+ * Only accounts configured with a local token file (token_source = 'file' with
+ * a non-empty token_file path) and their dependent inventory rows (tunnels,
+ * connectors, zones, resources) are replicated to remote data collectors, along
+ * with global metric mappings. Vault-backed accounts are intentionally excluded
+ * because raw vault key material and token_ciphertext are NEVER replicated;
+ * operators running remote collectors must provision token files on each remote
+ * collector host.
  */
 final class RemoteReplication {
 	/** @var Database */
@@ -43,8 +47,10 @@ final class RemoteReplication {
 	}
 
 	/**
-	 * Build metadata payloads for a remote data collector, stripping all raw
-	 * token ciphertexts and vault key material.
+	 * Build metadata payloads for a remote data collector, replicating only
+	 * file-backed accounts (with token_ciphertext forced to NULL) and their
+	 * dependent inventory tables. Vault-backed accounts and vault key material
+	 * never cross poller replication boundaries.
 	 *
 	 * @return array<string, array<int, array<string, mixed>>>
 	 */
@@ -53,23 +59,63 @@ final class RemoteReplication {
 			return array();
 		}
 
-		/* Explicitly omit token_ciphertext (replaced with NULL) so encrypted
-		 * blobs and vault key material never cross poller replication boundaries. */
+		/* Replicate only file-backed accounts so remote collectors never receive
+		 * enabled vault-backed rows whose token_ciphertext cannot be decrypted. */
 		$accounts = $this->db->fetchAll(
-			'SELECT id, cf_account_id, name, token_source, NULL AS token_ciphertext, token_file,
+			"SELECT id, cf_account_id, name, token_source, NULL AS token_ciphertext, token_file,
 				enabled, status, status_message, permissions, last_checked_at, last_verified_at,
 				collect_tunnels, collect_analytics, create_graphs, discovery_interval, created_at, updated_at
 			FROM plugin_cloudflare_accounts
-			ORDER BY id'
+			WHERE token_source = 'file' AND token_file IS NOT NULL AND token_file <> ''
+			ORDER BY id"
 		);
+
+		$accountIds = array();
+		foreach ($accounts as $account) {
+			$accountIds[] = (int) $account['id'];
+		}
+
+		$tunnels    = array();
+		$connectors = array();
+		$zones      = array();
+		$resources  = array();
+
+		if ($accountIds !== array()) {
+			$placeholders = implode(', ', array_fill(0, count($accountIds), '?'));
+			$tunnels      = $this->db->fetchAll(
+				'SELECT * FROM plugin_cloudflare_tunnels WHERE account_id IN (' . $placeholders . ') ORDER BY id',
+				$accountIds
+			);
+			$zones = $this->db->fetchAll(
+				'SELECT * FROM plugin_cloudflare_zones WHERE account_id IN (' . $placeholders . ') ORDER BY account_id, zone_id',
+				$accountIds
+			);
+			$resources = $this->db->fetchAll(
+				'SELECT * FROM plugin_cloudflare_resources WHERE account_id IN (' . $placeholders . ') ORDER BY id',
+				$accountIds
+			);
+
+			$tunnelIds = array();
+			foreach ($tunnels as $tunnel) {
+				$tunnelIds[] = (int) $tunnel['id'];
+			}
+
+			if ($tunnelIds !== array()) {
+				$tunnelPlaceholders = implode(', ', array_fill(0, count($tunnelIds), '?'));
+				$connectors         = $this->db->fetchAll(
+					'SELECT * FROM plugin_cloudflare_connectors WHERE tunnel_id IN (' . $tunnelPlaceholders . ') ORDER BY id',
+					$tunnelIds
+				);
+			}
+		}
 
 		return array(
 			'plugin_cloudflare_accounts'        => $accounts,
-			'plugin_cloudflare_tunnels'         => $this->db->fetchAll('SELECT * FROM plugin_cloudflare_tunnels ORDER BY id'),
-			'plugin_cloudflare_connectors'      => $this->db->fetchAll('SELECT * FROM plugin_cloudflare_connectors ORDER BY id'),
-			'plugin_cloudflare_zones'           => $this->db->fetchAll('SELECT * FROM plugin_cloudflare_zones ORDER BY account_id, zone_id'),
+			'plugin_cloudflare_tunnels'         => $tunnels,
+			'plugin_cloudflare_connectors'      => $connectors,
+			'plugin_cloudflare_zones'           => $zones,
 			'plugin_cloudflare_metric_mappings' => $this->db->fetchAll('SELECT * FROM plugin_cloudflare_metric_mappings ORDER BY metric_name'),
-			'plugin_cloudflare_resources'       => $this->db->fetchAll('SELECT * FROM plugin_cloudflare_resources ORDER BY id'),
+			'plugin_cloudflare_resources'       => $resources,
 		);
 	}
 

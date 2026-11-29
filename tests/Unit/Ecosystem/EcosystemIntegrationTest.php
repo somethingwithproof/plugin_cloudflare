@@ -245,6 +245,24 @@ final class EcosystemIntegrationTest extends TestCase {
 		chmod($keyFile, 0600);
 		$cleanChecks = $doctor->run();
 		$this->assertSame('ok', $cleanChecks[0]['status']);
+
+		// Missing vault key must fail when any configured account uses vault storage.
+		$missingKey     = $this->tmpDir . '/deleted.key';
+		$missingVault   = new DoctorChecks($db, new AccountRepository($db), new FrozenClock(1700005000), $missingKey, $this->tmpDir);
+		$missingResults = $missingVault->run();
+		$this->assertSame('fail', $missingResults[0]['status']);
+
+		$emptyPathVault = new DoctorChecks($db, new AccountRepository($db), new FrozenClock(1700005000), '', $this->tmpDir);
+		$this->assertSame('fail', $emptyPathVault->run()[0]['status']);
+
+		// Missing vault key remains ok when all configured accounts use token files.
+		$fileOnlyDb = self::sqliteDb();
+		$fileOnlyDb->execute(
+			'INSERT INTO plugin_cloudflare_accounts (cf_account_id, name, token_source, token_file, enabled, discovery_interval) VALUES (?, ?, ?, ?, 1, 300)',
+			array(str_repeat('b', 32), 'File Edge', 'file', $this->tmpDir . '/edge.token')
+		);
+		$fileOnlyDoctor = new DoctorChecks($fileOnlyDb, new AccountRepository($fileOnlyDb), new FrozenClock(1700005000), $missingKey, $this->tmpDir);
+		$this->assertSame('ok', $fileOnlyDoctor->run()[0]['status']);
 	}
 
 	public function testCascProviderAndRemoteReplicationExcludeRawSecrets(): void {
@@ -318,6 +336,24 @@ final class EcosystemIntegrationTest extends TestCase {
 		$this->assertFalse($secretApply['ok']);
 		$this->assertFalse($secretApply['applied']);
 
+		// Add a file-backed account alongside the vault-backed account, plus child inventory rows for both.
+		$db->execute(
+			'INSERT INTO plugin_cloudflare_accounts (cf_account_id, name, token_source, token_file, enabled, discovery_interval) VALUES (?, ?, ?, ?, 1, 300)',
+			array(str_repeat('e', 32), 'Remote File Account', 'file', '/etc/cacti/cloudflare/remote.token')
+		);
+		$db->execute(
+			'INSERT INTO plugin_cloudflare_tunnels (account_id, cf_tunnel_id, name, lifecycle, cf_status) VALUES (1, ?, ?, ?, ?), (2, ?, ?, ?, ?)',
+			array('0b0e3f43-63a8-4f0c-bb4c-0d6b2b5a2f10', 'vault-tunnel', 'active', 'healthy', '1b0e3f43-63a8-4f0c-bb4c-0d6b2b5a2f11', 'file-tunnel', 'active', 'healthy')
+		);
+		$db->execute(
+			'INSERT INTO plugin_cloudflare_connectors (tunnel_id, cf_connector_id) VALUES (1, ?), (2, ?)',
+			array('2b0e3f43-63a8-4f0c-bb4c-0d6b2b5a2f12', '3b0e3f43-63a8-4f0c-bb4c-0d6b2b5a2f13')
+		);
+		$db->execute(
+			'INSERT INTO plugin_cloudflare_zones (account_id, zone_id, name, listed) VALUES (1, ?, ?, 1), (2, ?, ?, 1)',
+			array(str_repeat('f', 32), 'vault.example', str_repeat('1', 32), 'file.example')
+		);
+
 		$replication = new RemoteReplication($db);
 		$sink        = new class () {
 			/** @var array<string, array{poller_id: int, rows: array<int, array<string, mixed>>}> */
@@ -343,11 +379,19 @@ final class EcosystemIntegrationTest extends TestCase {
 		$replication->handle(array('poller_id' => 2, 'rcnn_id' => 'c2', 'class' => 'hosts'), $capture);
 		$this->assertSame(array(), $sink->tables);
 
-		// Poller 2 replicates metadata with token_ciphertext stripped to null
+		// Poller 2 replicates only file-backed accounts and their dependent rows, excluding vault accounts & ciphertexts.
 		$replication->handle(array('remote_poller_id' => 2, 'rcnn_id' => 'c2', 'class' => 'all'), $capture);
 		$tables = $sink->tables;
 		$this->assertArrayHasKey('plugin_cloudflare_accounts', $tables);
+		$this->assertCount(1, $tables['plugin_cloudflare_accounts']['rows']);
+		$this->assertSame('file', $tables['plugin_cloudflare_accounts']['rows'][0]['token_source']);
+		$this->assertSame('/etc/cacti/cloudflare/remote.token', $tables['plugin_cloudflare_accounts']['rows'][0]['token_file']);
 		$this->assertNull($tables['plugin_cloudflare_accounts']['rows'][0]['token_ciphertext']);
+		$this->assertCount(1, $tables['plugin_cloudflare_tunnels']['rows']);
+		$this->assertSame('file-tunnel', $tables['plugin_cloudflare_tunnels']['rows'][0]['name']);
+		$this->assertCount(1, $tables['plugin_cloudflare_connectors']['rows']);
+		$this->assertCount(1, $tables['plugin_cloudflare_zones']['rows']);
+		$this->assertSame('file.example', $tables['plugin_cloudflare_zones']['rows'][0]['name']);
 		$this->assertStringNotContainsString($secret, (string) json_encode($tables));
 	}
 
@@ -359,109 +403,128 @@ final class EcosystemIntegrationTest extends TestCase {
 		require_once dirname(__DIR__, 3) . '/tests/Support/CactiGlueStubs.php';
 		require_once dirname(__DIR__, 3) . '/includes/ecosystem.php';
 
-		cloudflare_glue_reset();
+		$savedKeys    = array('database_hostname', 'database_port', 'database_default', 'database_sessions', 'cloudflare_glue');
+		$savedGlobals = array();
+		foreach ($savedKeys as $globalKey) {
+			$savedGlobals[$globalKey] = array(
+				'exists' => array_key_exists($globalKey, $GLOBALS),
+				'value'  => $GLOBALS[$globalKey] ?? null,
+			);
+		}
 
-		$pdo = new PDO('sqlite::memory:', null, null, array(PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION));
-		$pdo->exec('CREATE TABLE user_auth (id INTEGER PRIMARY KEY, enabled TEXT NOT NULL)');
-		$pdo->exec('CREATE TABLE plugin_realms (id INTEGER PRIMARY KEY, plugin TEXT NOT NULL, file TEXT NOT NULL)');
-		$pdo->exec('CREATE TABLE user_auth_realm (user_id INTEGER NOT NULL, realm_id INTEGER NOT NULL)');
-		$pdo->exec('CREATE TABLE user_auth_group (id INTEGER PRIMARY KEY, enabled TEXT NOT NULL)');
-		$pdo->exec('CREATE TABLE user_auth_group_members (group_id INTEGER NOT NULL, user_id INTEGER NOT NULL)');
-		$pdo->exec('CREATE TABLE user_auth_group_realm (group_id INTEGER NOT NULL, realm_id INTEGER NOT NULL)');
-		$pdo->exec('CREATE TABLE plugin_cloudflare_accounts (
-			id INTEGER PRIMARY KEY AUTOINCREMENT, cf_account_id TEXT NOT NULL, name TEXT NOT NULL,
-			token_source TEXT NOT NULL DEFAULT "vault", token_ciphertext TEXT NULL, token_file TEXT NULL,
-			enabled INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT "ok", status_message TEXT NOT NULL DEFAULT "",
-			permissions TEXT NULL, last_checked_at INTEGER NULL, last_verified_at INTEGER NULL,
-			collect_tunnels INTEGER NOT NULL DEFAULT 1, collect_analytics INTEGER NOT NULL DEFAULT 1,
-			create_graphs INTEGER NOT NULL DEFAULT 0, discovery_interval INTEGER NOT NULL DEFAULT 300,
-			created_at INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL DEFAULT 1
-		)');
-		$pdo->exec('CREATE TABLE plugin_cloudflare_tunnels (
-			id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, cf_tunnel_id TEXT NOT NULL,
-			name TEXT NOT NULL, lifecycle TEXT NOT NULL DEFAULT "active", cf_status TEXT NOT NULL DEFAULT "healthy",
-			tun_type TEXT NOT NULL DEFAULT "cfd_tunnel", connector_count INTEGER NULL, connection_count INTEGER NULL, last_seen_at INTEGER NULL
-		)');
-		$pdo->exec('CREATE TABLE plugin_cloudflare_connectors (id INTEGER PRIMARY KEY AUTOINCREMENT, tunnel_id INTEGER NOT NULL, cf_connector_id TEXT NOT NULL)');
-		$pdo->exec('CREATE TABLE plugin_cloudflare_zones (account_id INTEGER NOT NULL, zone_id TEXT NOT NULL, name TEXT NOT NULL, listed INTEGER NOT NULL DEFAULT 1)');
-		$pdo->exec('CREATE TABLE plugin_cloudflare_jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, job_type TEXT NOT NULL, last_status TEXT NOT NULL DEFAULT "ok", last_error_class TEXT NULL, consecutive_failures INTEGER NOT NULL DEFAULT 0)');
-		$pdo->exec('CREATE TABLE plugin_cloudflare_metric_mappings (metric_name TEXT PRIMARY KEY, schema_version INTEGER NOT NULL, ds_type TEXT NOT NULL, unit TEXT NOT NULL, query_field TEXT NOT NULL, data_template_hash TEXT NOT NULL, rrd_ds_name TEXT NOT NULL)');
-		$pdo->exec('CREATE TABLE plugin_cloudflare_resources (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, kind TEXT NOT NULL, host_id INTEGER NOT NULL)');
+		try {
+			cloudflare_glue_reset();
 
-		$pdo->exec("INSERT INTO user_auth (id, enabled) VALUES (10, 'on'), (11, 'on'), (12, 'off')");
-		$pdo->exec("INSERT INTO plugin_realms (id, plugin, file) VALUES (5, 'cloudflare', 'cloudflare.php')");
-		$pdo->exec('INSERT INTO user_auth_realm (user_id, realm_id) VALUES (10, 105)');
-		$pdo->exec("INSERT INTO user_auth_group (id, enabled) VALUES (2, 'on')");
-		$pdo->exec('INSERT INTO user_auth_group_members (group_id, user_id) VALUES (2, 11)');
-		$pdo->exec('INSERT INTO user_auth_group_realm (group_id, realm_id) VALUES (2, 105)');
+			$pdo = new PDO('sqlite::memory:', null, null, array(PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION));
+			$pdo->exec('CREATE TABLE user_auth (id INTEGER PRIMARY KEY, enabled TEXT NOT NULL)');
+			$pdo->exec('CREATE TABLE plugin_realms (id INTEGER PRIMARY KEY, plugin TEXT NOT NULL, file TEXT NOT NULL)');
+			$pdo->exec('CREATE TABLE user_auth_realm (user_id INTEGER NOT NULL, realm_id INTEGER NOT NULL)');
+			$pdo->exec('CREATE TABLE user_auth_group (id INTEGER PRIMARY KEY, enabled TEXT NOT NULL)');
+			$pdo->exec('CREATE TABLE user_auth_group_members (group_id INTEGER NOT NULL, user_id INTEGER NOT NULL)');
+			$pdo->exec('CREATE TABLE user_auth_group_realm (group_id INTEGER NOT NULL, realm_id INTEGER NOT NULL)');
+			$pdo->exec('CREATE TABLE plugin_cloudflare_accounts (
+				id INTEGER PRIMARY KEY AUTOINCREMENT, cf_account_id TEXT NOT NULL, name TEXT NOT NULL,
+				token_source TEXT NOT NULL DEFAULT "vault", token_ciphertext TEXT NULL, token_file TEXT NULL,
+				enabled INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT "ok", status_message TEXT NOT NULL DEFAULT "",
+				permissions TEXT NULL, last_checked_at INTEGER NULL, last_verified_at INTEGER NULL,
+				collect_tunnels INTEGER NOT NULL DEFAULT 1, collect_analytics INTEGER NOT NULL DEFAULT 1,
+				create_graphs INTEGER NOT NULL DEFAULT 0, discovery_interval INTEGER NOT NULL DEFAULT 300,
+				created_at INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL DEFAULT 1
+			)');
+			$pdo->exec('CREATE TABLE plugin_cloudflare_tunnels (
+				id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, cf_tunnel_id TEXT NOT NULL,
+				name TEXT NOT NULL, lifecycle TEXT NOT NULL DEFAULT "active", cf_status TEXT NOT NULL DEFAULT "healthy",
+				tun_type TEXT NOT NULL DEFAULT "cfd_tunnel", connector_count INTEGER NULL, connection_count INTEGER NULL, last_seen_at INTEGER NULL
+			)');
+			$pdo->exec('CREATE TABLE plugin_cloudflare_connectors (id INTEGER PRIMARY KEY AUTOINCREMENT, tunnel_id INTEGER NOT NULL, cf_connector_id TEXT NOT NULL)');
+			$pdo->exec('CREATE TABLE plugin_cloudflare_zones (account_id INTEGER NOT NULL, zone_id TEXT NOT NULL, name TEXT NOT NULL, listed INTEGER NOT NULL DEFAULT 1)');
+			$pdo->exec('CREATE TABLE plugin_cloudflare_jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, job_type TEXT NOT NULL, last_status TEXT NOT NULL DEFAULT "ok", last_error_class TEXT NULL, consecutive_failures INTEGER NOT NULL DEFAULT 0)');
+			$pdo->exec('CREATE TABLE plugin_cloudflare_metric_mappings (metric_name TEXT PRIMARY KEY, schema_version INTEGER NOT NULL, ds_type TEXT NOT NULL, unit TEXT NOT NULL, query_field TEXT NOT NULL, data_template_hash TEXT NOT NULL, rrd_ds_name TEXT NOT NULL)');
+			$pdo->exec('CREATE TABLE plugin_cloudflare_resources (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, kind TEXT NOT NULL, host_id INTEGER NOT NULL)');
 
-		$db = new Database($pdo);
-		$this->assertFalse(cloudflare_user_has_view_realm($db, 0));
-		$this->assertTrue(cloudflare_user_has_view_realm($db, 10));
-		$this->assertTrue(cloudflare_user_has_view_realm($db, 11));
-		$this->assertFalse(cloudflare_user_has_view_realm($db, 12));
+			$pdo->exec("INSERT INTO user_auth (id, enabled) VALUES (10, 'on'), (11, 'on'), (12, 'off')");
+			$pdo->exec("INSERT INTO plugin_realms (id, plugin, file) VALUES (5, 'cloudflare', 'cloudflare.php')");
+			$pdo->exec('INSERT INTO user_auth_realm (user_id, realm_id) VALUES (10, 105)');
+			$pdo->exec("INSERT INTO user_auth_group (id, enabled) VALUES (2, 'on')");
+			$pdo->exec('INSERT INTO user_auth_group_members (group_id, user_id) VALUES (2, 11)');
+			$pdo->exec('INSERT INTO user_auth_group_realm (group_id, realm_id) VALUES (2, 105)');
 
-		$GLOBALS['database_hostname'] = 'sqlite';
-		$GLOBALS['database_port']     = '0';
-		$GLOBALS['database_default']  = 'memory';
-		$GLOBALS['database_sessions'] = array('sqlite:0:memory' => $pdo);
+			$db = new Database($pdo);
+			$this->assertFalse(cloudflare_user_has_view_realm($db, 0));
+			$this->assertTrue(cloudflare_user_has_view_realm($db, 10));
+			$this->assertTrue(cloudflare_user_has_view_realm($db, 11));
+			$this->assertFalse(cloudflare_user_has_view_realm($db, 12));
 
-		$registrar = new class () {
-			/** @var array<string, array<string, mixed>> */
-			public $abilities = array();
+			$GLOBALS['database_hostname'] = 'sqlite';
+			$GLOBALS['database_port']     = '0';
+			$GLOBALS['database_default']  = 'memory';
+			$GLOBALS['database_sessions'] = array('sqlite:0:memory' => $pdo);
 
-			public function registerCategory(string $id, string $label): void {
+			$registrar = new class () {
+				/** @var array<string, array<string, mixed>> */
+				public $abilities = array();
+
+				public function registerCategory(string $id, string $label): void {
+				}
+
+				/** @param array<string, mixed> $def */
+				public function register(string $id, array $def): void {
+					$this->abilities[$id] = $def;
+				}
+			};
+
+			cloudflare_abilities_register($registrar);
+			$this->assertArrayHasKey('cloudflare-list-tunnels', $registrar->abilities);
+			$this->assertTrue(($registrar->abilities['cloudflare-list-tunnels']['permission'])(10));
+			$this->assertFalse(($registrar->abilities['cloudflare-list-tunnels']['permission'])(12));
+
+			$checks = cloudflare_doctor_register_checks(array('mode' => 'run', 'plugin' => 'cloudflare'));
+			$this->assertCount(4, $checks);
+			$this->assertSame('cloudflare.vault_key', $checks[0]['id']);
+
+			$debugSections = cloudflare_doctor_register_debug_info(array('plugin' => 'cloudflare'));
+			$this->assertCount(1, $debugSections);
+			$this->assertSame('cloudflare.overview', $debugSections[0]['id']);
+			$this->assertSame('cloudflare', $debugSections[0]['plugin']);
+			$this->assertArrayHasKey('plugin_version', $debugSections[0]['fields']);
+
+			$cascRegistrar = new class () {
+				/** @var array<int, array<string, mixed>> */
+				public $registered = array();
+
+				/** @param array<string, mixed> $desc */
+				public function register(array $desc): void {
+					$this->registered[] = $desc;
+				}
+			};
+			$provider = cloudflare_casc_register_providers($cascRegistrar);
+			$this->assertCount(1, $cascRegistrar->registered);
+			$this->assertSame('cloudflare', $provider['slug']);
+			$this->assertSame('1.0', $provider['schemaVersion']);
+
+			$resources = cloudflare_api_register_resources(array());
+			$this->assertSame(array('cloudflareAccounts', 'cloudflareTunnels'), array_column($resources, 'collection'));
+
+			$rep = cloudflare_replicate_out(array('remote_poller_id' => 2, 'rcnn_id' => new stdClass(), 'class' => 'all'));
+			$this->assertSame(2, $rep['remote_poller_id']);
+
+			// Disabled plugin returns early without echoing Doctor context
+			cloudflare_glue_reset();
+			$GLOBALS['cloudflare_glue']['enabled'] = false;
+			$this->assertSame(array(), cloudflare_doctor_register_checks(array('mode' => 'run', 'plugin' => 'cloudflare')));
+			$this->assertSame(array(), cloudflare_doctor_register_debug_info(array('plugin' => 'cloudflare')));
+			$this->assertSame(array('keep'), cloudflare_casc_register_providers(array('keep')));
+			$this->assertSame(array(array('collection' => 'keep')), cloudflare_api_register_resources(array(array('collection' => 'keep'))));
+			$this->assertSame('raw', cloudflare_replicate_out('raw'));
+		} finally {
+			foreach ($savedGlobals as $globalKey => $state) {
+				if ($state['exists']) {
+					$GLOBALS[$globalKey] = $state['value'];
+				} else {
+					unset($GLOBALS[$globalKey]);
+				}
 			}
-
-			/** @param array<string, mixed> $def */
-			public function register(string $id, array $def): void {
-				$this->abilities[$id] = $def;
-			}
-		};
-
-		cloudflare_abilities_register($registrar);
-		$this->assertArrayHasKey('cloudflare-list-tunnels', $registrar->abilities);
-		$this->assertTrue(($registrar->abilities['cloudflare-list-tunnels']['permission'])(10));
-		$this->assertFalse(($registrar->abilities['cloudflare-list-tunnels']['permission'])(12));
-
-		$checks = cloudflare_doctor_register_checks(array('mode' => 'run', 'plugin' => 'cloudflare'));
-		$this->assertCount(4, $checks);
-		$this->assertSame('cloudflare.vault_key', $checks[0]['id']);
-
-		$debugSections = cloudflare_doctor_register_debug_info(array('plugin' => 'cloudflare'));
-		$this->assertCount(1, $debugSections);
-		$this->assertSame('cloudflare.overview', $debugSections[0]['id']);
-		$this->assertSame('cloudflare', $debugSections[0]['plugin']);
-		$this->assertArrayHasKey('plugin_version', $debugSections[0]['fields']);
-
-		$cascRegistrar = new class () {
-			/** @var array<int, array<string, mixed>> */
-			public $registered = array();
-
-			/** @param array<string, mixed> $desc */
-			public function register(array $desc): void {
-				$this->registered[] = $desc;
-			}
-		};
-		$provider = cloudflare_casc_register_providers($cascRegistrar);
-		$this->assertCount(1, $cascRegistrar->registered);
-		$this->assertSame('cloudflare', $provider['slug']);
-		$this->assertSame('1.0', $provider['schemaVersion']);
-
-		$resources = cloudflare_api_register_resources(array());
-		$this->assertSame(array('cloudflareAccounts', 'cloudflareTunnels'), array_column($resources, 'collection'));
-
-		$rep = cloudflare_replicate_out(array('remote_poller_id' => 2, 'rcnn_id' => new stdClass(), 'class' => 'all'));
-		$this->assertSame(2, $rep['remote_poller_id']);
-
-		// Disabled plugin returns early without echoing Doctor context
-		cloudflare_glue_reset();
-		$GLOBALS['cloudflare_glue']['enabled'] = false;
-		$this->assertSame(array(), cloudflare_doctor_register_checks(array('mode' => 'run', 'plugin' => 'cloudflare')));
-		$this->assertSame(array(), cloudflare_doctor_register_debug_info(array('plugin' => 'cloudflare')));
-		$this->assertSame(array('keep'), cloudflare_casc_register_providers(array('keep')));
-		$this->assertSame(array(array('collection' => 'keep')), cloudflare_api_register_resources(array(array('collection' => 'keep'))));
-		$this->assertSame('raw', cloudflare_replicate_out('raw'));
+		}
 	}
 
 	public function testDoctorDebugInfoRedactsSecretsAndReportsCounts(): void {

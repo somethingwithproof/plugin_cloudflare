@@ -44,6 +44,30 @@ $cloudflare_usage = "usage: cli/cloudflare.php export [--format=yaml|xml] [--fil
 	. "       cli/cloudflare.php health [--format=text|json]\n";
 
 /**
+ * Write the complete payload to an open stream, failing on short writes.
+ *
+ * @param  resource $handle
+ * @param  string   $content
+ * @return bool
+ */
+function cloudflare_cli_write_all($handle, string $content) : bool {
+	$total   = strlen($content);
+	$written = 0;
+
+	while ($written < $total) {
+		$bytes = @fwrite($handle, substr($content, $written));
+
+		if ($bytes === false || $bytes === 0) {
+			return false;
+		}
+
+		$written += $bytes;
+	}
+
+	return true;
+}
+
+/**
  * @param array<int, string> $argv
  */
 function cloudflare_cli_main(array $argv, string $usage) : int {
@@ -114,17 +138,38 @@ function cloudflare_cli_main(array $argv, string $usage) : int {
 	$service = cloudflare_config_service();
 
 	if ($command === 'export') {
-		$output = $service->export($format);
+		try {
+			$output = $service->export($format);
+		} catch (InvalidArgumentException $e) {
+			fwrite(STDERR, 'ERROR: ' . $e->getMessage() . "\n");
+
+			return 1;
+		}
 
 		if ($file === '' || $file === '-') {
-			fwrite(STDOUT, $output);
+			if (!cloudflare_cli_write_all(STDOUT, $output)) {
+				fwrite(STDERR, "ERROR: Unable to write complete export to stdout\n");
+
+				return 1;
+			}
 
 			return 0;
 		}
 
 		$handle = @fopen($file, 'x');
-		if ($handle === false || fwrite($handle, $output) === false || !fclose($handle) || !chmod($file, 0600)) {
+
+		if ($handle === false) {
 			fwrite(STDERR, 'ERROR: Cannot create ' . $file . " (file must not already exist)\n");
+
+			return 1;
+		}
+
+		$wrote  = cloudflare_cli_write_all($handle, $output);
+		$closed = fclose($handle);
+
+		if (!$wrote || !$closed || !@chmod($file, 0600)) {
+			@unlink($file);
+			fwrite(STDERR, 'ERROR: Failed to write complete export to ' . $file . "\n");
 
 			return 1;
 		}

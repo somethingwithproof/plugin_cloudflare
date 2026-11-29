@@ -135,14 +135,37 @@ final class DoctorChecks {
 	 * @return array{id: string, plugin: string, category: string, title: string, status: string, message: string, details: string, remediation: string}
 	 */
 	private function checkVaultKey(): array {
-		$path  = $this->keyFile;
-		$title = 'Cloudflare token vault key';
+		$path             = $this->keyFile;
+		$title            = 'Cloudflare token vault key';
+		$hasVaultAccounts = $this->hasVaultAccounts();
 
 		if ($path === '') {
+			if ($hasVaultAccounts) {
+				return self::result(
+					'cloudflare.vault_key',
+					'fail',
+					$title,
+					'Token vault key path is empty while vault-backed accounts exist',
+					'One or more configured accounts use encrypted vault storage, but cloudflare_key_file is empty.',
+					'Configure cloudflare_key_file to a 32-byte key file or migrate accounts to token files.'
+				);
+			}
+
 			return self::result('cloudflare.vault_key', 'warn', $title, 'Token vault key path is empty', 'No key file path is configured; only token files can be used.', 'Configure cloudflare_key_file or store account credentials in token files.');
 		}
 
 		if (!file_exists($path) && !is_link($path)) {
+			if ($hasVaultAccounts) {
+				return self::result(
+					'cloudflare.vault_key',
+					'fail',
+					$title,
+					'Token vault key file is missing while vault-backed accounts exist',
+					'Key file ' . $path . ' is absent, so vault-backed accounts cannot decrypt their stored tokens.',
+					'Restore the 32-byte token vault key file or migrate accounts to token files.'
+				);
+			}
+
 			return self::result('cloudflare.vault_key', 'ok', $title, 'Token vault key file not present (token-file mode)', 'Key file ' . $path . ' is absent; accounts must use token files.', '');
 		}
 
@@ -174,6 +197,22 @@ final class DoctorChecks {
 		}
 
 		return self::result('cloudflare.vault_key', 'ok', $title, 'Token vault key file is valid and properly restricted', sprintf('Key file %s passed mode (%04o) and length checks.', $path, $perms), '');
+	}
+
+	/**
+	 * Determine whether any configured account relies on encrypted vault storage.
+	 *
+	 * @return bool
+	 */
+	private function hasVaultAccounts(): bool {
+		foreach ($this->accounts->all() as $account) {
+			$material = $this->accounts->tokenMaterial($account->id());
+			if ($material['source'] !== 'file') {
+				return true;
+			}
+		}
+
+		return false;
 	}
 
 	/**

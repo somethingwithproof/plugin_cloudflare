@@ -44,7 +44,8 @@ final class GraphqlAnalyticsClientTest extends TestCase {
 	protected function setUp(): void {
 		$this->transport = new FakeTransport();
 		$this->client    = new GraphqlAnalyticsClient(
-			new CloudflareClient($this->transport, new RetryPolicy(new FrozenClock(), new RecordingSleeper(), 1, 2))
+			new CloudflareClient($this->transport, new RetryPolicy(new FrozenClock(), new RecordingSleeper(), 1, 2)),
+			new FrozenClock(1500)
 		);
 	}
 
@@ -72,12 +73,13 @@ final class GraphqlAnalyticsClientTest extends TestCase {
 	}
 
 	public function testRateLimitBackoffRetriesAndSucceeds(): void {
+		$tunnelUuid = '0b0e3f43-63a8-4f0c-bb4c-0d6b2b5a2f10';
 		$this->transport->queue(new Response(429, array('retry-after' => '1'), '{}'));
-		$this->transport->queue(new Response(200, array(), '{"data":{"viewer":{"accounts":[{"total":[{"count":200,"sum":{"edgeResponseBytes":4096},"avg":{"edgeTimeToFirstByteMs":31.2}}],"errors":[{"count":4}]}]}},"errors":null}'));
+		$this->transport->queue(new Response(200, array(), '{"data":{"viewer":{"accounts":[{"total":[{"count":200,"sum":{"bits":32768,"egressBits":8192},"avg":{"bitRate":1024.5}}]}]}},"errors":null}'));
 
 		$metrics = $this->client->collectTunnelMetrics(
 			str_repeat('a', 32),
-			'0b0e3f43-63a8-4f0c-bb4c-0d6b2b5a2f10',
+			$tunnelUuid,
 			'cfut_' . str_repeat('b', 40),
 			1000,
 			1300,
@@ -85,10 +87,65 @@ final class GraphqlAnalyticsClientTest extends TestCase {
 			}
 		);
 
-		$this->assertSame(200.0, $metrics['requests']);
-		$this->assertSame(2.0, $metrics['error_rate_pct']);
-		$this->assertSame(31.2, $metrics['edge_latency_avg_ms']);
+		$this->assertSame(200.0, $metrics['connections']);
+		$this->assertSame(32768.0, $metrics['bits']);
+		$this->assertSame(8192.0, $metrics['egress_bits']);
+		$this->assertSame(4096.0, $metrics['bytes']);
+		$this->assertSame(1024.0, $metrics['egress_bytes']);
+		$this->assertSame(1024.5, $metrics['bit_rate_avg']);
 		$this->assertCount(2, $this->transport->requests());
+
+		$payload = json_decode((string) $this->transport->requests()[0]->body(), true);
+		$this->assertIsArray($payload);
+		$this->assertStringContainsString('cloudflareTunnelsAnalyticsAdaptiveGroups', (string) $payload['query']);
+		$this->assertStringContainsString('deviceID: $tunnel', (string) $payload['query']);
+		$this->assertSame($tunnelUuid, $payload['variables']['tunnel']);
+	}
+
+	public function testEveryAllowlistedGraphqlQueryUsesAllDeclaredVariables(): void {
+		$token = 'cfut_' . str_repeat('a', 40);
+
+		foreach (GraphqlAnalyticsClient::allowedQueries() as $queryName) {
+			$this->transport->queue(new Response(200, array(), '{"data":{},"errors":null}'));
+			$this->client->executeAllowlisted($queryName, array(), $token);
+		}
+
+		$requests = $this->transport->requests();
+		$this->assertCount(count(GraphqlAnalyticsClient::allowedQueries()), $requests);
+
+		foreach ($requests as $idx => $request) {
+			$payload = json_decode((string) $request->body(), true);
+			$this->assertIsArray($payload);
+			$query = (string) ($payload['query'] ?? '');
+			$this->assertSame(1, preg_match('/^query\(([^)]+)\)\s*(\{.*\})\z/s', $query, $parts), 'Query #' . $idx . ' must be a read-only query');
+
+			preg_match_all('/\$([A-Za-z_][A-Za-z0-9_]*)\s*:/', $parts[1], $declared);
+			$this->assertNotEmpty($declared[1], 'Query #' . $idx . ' must declare variables');
+
+			foreach ($declared[1] as $varName) {
+				$this->assertMatchesRegularExpression(
+					'/\$' . preg_quote($varName, '/') . '\b/',
+					$parts[2],
+					'Variable $' . $varName . ' declared but unused in query #' . $idx
+				);
+			}
+		}
+	}
+
+	public function testCollectZoneMetricsReturnsNullWhenWindowExceedsNotOlderThanRetention(): void {
+		$zone  = str_repeat('a', 32);
+		$token = 'cfut_' . str_repeat('a', 40);
+		$now   = 1700200000;
+		$start = $now - 172800; // 2 days ago, beyond notOlderThan=86400
+		$end   = $start + 300;
+
+		$this->transport->queue(new Response(200, array(), '{"data":{"viewer":{"zones":[{"settings":{"httpRequestsAdaptiveGroups":{"enabled":true,"maxDuration":86400,"notOlderThan":86400,"maxPageSize":100,"maxNumberOfFields":40}}}]}},"errors":null}'));
+
+		$metrics = $this->client->collectZoneMetrics($zone, $token, $start, $end, static function (): void {
+		}, $now);
+
+		$this->assertNull($metrics);
+		$this->assertCount(1, $this->transport->requests(), 'Expired window must return null without issuing data query');
 	}
 
 	public function testRejectsInvalidZoneOrTunnelIdentifiers(): void {
@@ -137,6 +194,9 @@ final class GraphqlAnalyticsClientTest extends TestCase {
 		$unknown = AnalyticsSummary::evaluateSample(null);
 		$this->assertSame(AnalyticsSummary::STATUS_UNKNOWN, $unknown['status']);
 
+		$zeroReqEval = AnalyticsSummary::evaluateSample(array('requests' => 0.0, 'error_rate_pct' => null));
+		$this->assertSame(AnalyticsSummary::STATUS_UNKNOWN, $zeroReqEval['status']);
+
 		if (extension_loaded('pdo_sqlite')) {
 			$pdo = new PDO('sqlite::memory:', null, null, array(PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION));
 			$pdo->exec('CREATE TABLE plugin_cloudflare_accounts (id INTEGER PRIMARY KEY, enabled INTEGER NOT NULL, discovery_interval INTEGER NOT NULL)');
@@ -150,6 +210,7 @@ final class GraphqlAnalyticsClientTest extends TestCase {
 			$pdo->exec("INSERT INTO plugin_cloudflare_zones VALUES (1, '" . str_repeat('b', 32) . "', 'deg.example', 1, 'ok', 1700000900, 1700000600, 1700000900, 1000, 50000, 25, 1)");
 			$pdo->exec("INSERT INTO plugin_cloudflare_zones VALUES (1, '" . str_repeat('c', 32) . "', 'crit.example', 1, 'ok', 1700000900, 1700000600, 1700000900, 1000, 50000, 80, 1)");
 			$pdo->exec("INSERT INTO plugin_cloudflare_zones VALUES (1, '" . str_repeat('d', 32) . "', 'stale.example', 1, 'ok', 1699000000, 1698999700, 1699000000, 1000, 50000, 0, 1)");
+			$pdo->exec("INSERT INTO plugin_cloudflare_zones VALUES (1, '" . str_repeat('e', 32) . "', 'idle.example', 1, 'ok', 1700000900, 1700000600, 1700000900, 0, 0, 0, 1)");
 
 			$summary = (new AnalyticsSummary(new Database($pdo), new FrozenClock(1700001000)))->summarizeZones(1);
 			$byName  = array();
@@ -160,6 +221,8 @@ final class GraphqlAnalyticsClientTest extends TestCase {
 			$this->assertSame(AnalyticsSummary::STATUS_DEGRADED, $byName['deg.example']['status']);
 			$this->assertSame(AnalyticsSummary::STATUS_CRITICAL, $byName['crit.example']['status']);
 			$this->assertSame(AnalyticsSummary::STATUS_UNKNOWN, $byName['stale.example']['status']);
+			$this->assertNull($byName['idle.example']['error_rate_pct']);
+			$this->assertSame(AnalyticsSummary::STATUS_UNKNOWN, $byName['idle.example']['status']);
 		}
 	}
 
@@ -221,7 +284,7 @@ final class GraphqlAnalyticsClientTest extends TestCase {
 		));
 		$this->transport->queue(new Response(200, array(), (string) $tlsBody));
 
-		$enterprise = $this->client->collectZoneEnterpriseMetrics($zone, $token, 1000, 1300, $now, $nop);
+		$enterprise = $this->client->collectZoneEnterpriseMetrics($zone, $token, $now - 600, $now - 300, $now, $nop);
 
 		$this->assertSame(75.0, $enterprise->cacheHitRequestsPct());
 		$this->assertSame(80.0, $enterprise->cacheHitBytesPct());

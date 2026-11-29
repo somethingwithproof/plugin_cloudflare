@@ -132,6 +132,45 @@ final class AccountRepository {
 	}
 
 	/**
+	 * Conditionally update an account row only if every column in $expected
+	 * still holds its planned value, preventing lost updates under concurrency.
+	 *
+	 * @param int                        $id       Account row ID
+	 * @param array<string, scalar|null> $row      Columns to update
+	 * @param array<string, scalar|null> $expected Columns and values that must still match
+	 * @return bool True when the row matched and was updated
+	 */
+	public function updateIfMatches(int $id, array $row, array $expected): bool {
+		$assignments = array();
+		foreach (self::columns($row) as $column) {
+			$assignments[] = $column . ' = ?';
+		}
+
+		$params   = array_values($row);
+		$where    = array('id = ?');
+		$params[] = $id;
+
+		if ($expected !== array()) {
+			self::columns($expected);
+			foreach ($expected as $column => $value) {
+				if ($value === null) {
+					$where[] = $column . ' IS NULL';
+				} else {
+					$where[]  = $column . ' = ?';
+					$params[] = $value;
+				}
+			}
+		}
+
+		$affected = $this->db->execute(
+			'UPDATE ' . self::TABLE . ' SET ' . implode(', ', $assignments) . ' WHERE ' . implode(' AND ', $where),
+			$params
+		);
+
+		return $affected === 1;
+	}
+
+	/**
 	 * Delete.
 	 *
 	 * @param int $id

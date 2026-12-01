@@ -144,7 +144,58 @@ final class CurlTransportTest extends TestCase {
 		$this->assertNotLeaked($token, $e->getMessage(), 'message');
 		$this->assertNotLeaked($token, $e->getDetail(), 'detail');
 		$this->assertNotLeaked($token, (string) $e, '__toString');
-		$this->assertNotLeaked($token, print_r($e->getTrace(), true), 'trace');
+		$this->assertNotLeaked($token, $this->safeTrace($e->getTrace()), 'trace');
+	}
+
+	/**
+	 * Render only scalar trace arguments and Request's redacted debug view.
+	 * Printing CurlHandle arguments recursively can allocate excessive memory
+	 * on newer PHP versions.
+	 *
+	 * @param array<int, array<string, mixed>> $trace
+	 * @return string
+	 */
+	private function safeTrace(array $trace): string {
+		$frames = array();
+		foreach ($trace as $frame) {
+			$parts = array();
+			foreach ($frame as $key => $value) {
+				$parts[] = $key . '=' . $this->safeTraceValue($value);
+			}
+			$frames[] = implode(' ', $parts);
+		}
+
+		return implode("\n", $frames);
+	}
+
+	/**
+	 * @param mixed $value
+	 * @param int $depth
+	 * @return string
+	 */
+	private function safeTraceValue($value, int $depth = 0): string {
+		if ($depth > 8) {
+			return '[nested]';
+		}
+		if ($value instanceof Request) {
+			return print_r($value->__debugInfo(), true);
+		}
+		if (is_array($value)) {
+			$parts = array();
+			foreach ($value as $key => $item) {
+				$parts[] = (string) $key . '=>' . $this->safeTraceValue($item, $depth + 1);
+			}
+
+			return '[' . implode(',', $parts) . ']';
+		}
+		if (is_object($value)) {
+			return 'object(' . get_class($value) . ')';
+		}
+		if (is_resource($value)) {
+			return 'resource(' . get_resource_type($value) . ')';
+		}
+
+		return is_scalar($value) || $value === null ? var_export($value, true) : gettype($value);
 	}
 
 	private function sendExpectingFailure(CurlTransport $t, Request $r, int $connect, int $total): TransportException {

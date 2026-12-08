@@ -44,30 +44,44 @@ final class ZoneAnalytics {
 		callable $budget
 	): array {
 		$zones = array();
-
 		for ($page = 1; $page <= 20; $page++) {
-			$budget();
-			$body = $this->client->request('GET', '/zones', $token, array('account.id' => $account, 'page' => $page, 'per_page' => 50));
-			$rows = $body['result'] ?? null;
-
-			if (!is_array($rows) || count($rows) > 50) {
+			$batch = $this->zonePage($account, $token, $page, $budget);
+			if (array_intersect_key($zones, $batch) !== array()) {
 				throw new ApiException(ErrorClass::MALFORMED);
 			}
-
-			foreach ($rows as $zone) {
-				if (!is_array($zone) || !isset($zone['id'], $zone['name'], $zone['account']['id']) || !is_string($zone['id']) || preg_match('/^[a-f0-9]{32}\z/', $zone['id']) !== 1 || !is_string($zone['name']) || $zone['account']['id'] !== $account || isset($zones[$zone['id']])) {
-					throw new ApiException(ErrorClass::MALFORMED);
-				}
-
-				$zones[$zone['id']] = substr($zone['name'], 0, 255);
-			}
-
-			if (count($rows) < 50) {
+			$zones += $batch;
+			if (count($batch) < 50) {
 				return $zones;
 			}
 		}
-
 		throw new ApiException(ErrorClass::MALFORMED, null, array(), 'zone pagination budget exceeded');
+	}
+
+	/** @return array<string, string> Zone tags and names on one page of the account inventory. */
+	public function zonePage(
+		string $account,
+		#[\SensitiveParameter]
+		string $token,
+		int $page,
+		callable $budget
+	): array {
+		$zones = array();
+		$budget();
+		$body = $this->client->request('GET', '/zones', $token, array('account.id' => $account, 'page' => $page, 'per_page' => 50));
+		$rows = $body['result'] ?? null;
+
+		if (!is_array($rows) || count($rows) > 50) {
+			throw new ApiException(ErrorClass::MALFORMED);
+		}
+
+		foreach ($rows as $zone) {
+			if (!is_array($zone) || !isset($zone['id'], $zone['name'], $zone['account']['id']) || !is_string($zone['id']) || preg_match('/^[a-f0-9]{32}\z/', $zone['id']) !== 1 || !is_string($zone['name']) || $zone['account']['id'] !== $account || isset($zones[$zone['id']])) {
+				throw new ApiException(ErrorClass::MALFORMED);
+			}
+
+			$zones[$zone['id']] = substr($zone['name'], 0, 255);
+		}
+		return $zones;
 	}
 
 	/**

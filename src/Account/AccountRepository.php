@@ -120,15 +120,7 @@ final class AccountRepository {
 	 * @param array<string, scalar|null> $row
 	 */
 	public function update(int $id, array $row): void {
-		$assignments = array();
-		foreach (self::columns($row) as $column) {
-			$assignments[] = $column . ' = ?';
-		}
-
-		$params   = array_values($row);
-		$params[] = $id;
-
-		$this->db->execute('UPDATE ' . self::TABLE . ' SET ' . implode(', ', $assignments) . ' WHERE id = ?', $params);
+		$this->updateIfMatches($id, $row, array());
 	}
 
 	/**
@@ -162,12 +154,21 @@ final class AccountRepository {
 			}
 		}
 
-		$affected = $this->db->execute(
-			'UPDATE ' . self::TABLE . ' SET ' . implode(', ', $assignments) . ' WHERE ' . implode(' AND ', $where),
-			$params
-		);
+		$query = 'UPDATE ' . self::TABLE . ' SET ' . implode(', ', $assignments) . ' WHERE ' . implode(' AND ', $where);
+		if (!isset($row['cf_account_id'])) {
+			return $this->db->execute($query, $params) === 1;
+		}
 
-		return $affected === 1;
+		return $this->db->transactional(function () use ($id, $row, $query, $params): bool {
+			$previous = $this->db->fetchCell('SELECT cf_account_id FROM ' . self::TABLE . ' WHERE id = ? FOR UPDATE', array($id));
+			$updated = $this->db->execute($query, $params) === 1;
+			if ($updated && $previous !== $row['cf_account_id']) {
+				// Readers and pollers must never see the old account's inventory under its replacement.
+				$this->db->execute('DELETE FROM plugin_cloudflare_zones WHERE account_id = ?', array($id));
+				$this->db->execute('DELETE FROM plugin_cloudflare_zone_scan WHERE account_id = ?', array($id));
+			}
+			return $updated;
+		});
 	}
 
 	/**

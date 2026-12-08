@@ -45,6 +45,38 @@ final class ZoneAnalyticsTest extends TestCase {
 		$this->transport->queue(new Response(200, array(), json_encode(array('data' => array('viewer' => array('zones' => array(array('settings' => array('httpRequestsAdaptiveGroups' => array_merge(array('enabled' => true, 'maxDuration' => 86400, 'notOlderThan' => 86400, 'maxPageSize' => 100, 'maxNumberOfFields' => 40), $settings)))))), 'errors' => null), JSON_THROW_ON_ERROR)));
 	}
 
+	/** @param array<int> $ids */
+	private function queueZonePage(array $ids): void {
+		$rows = array();
+		foreach ($ids as $id) {
+			$rows[] = array('id' => sprintf('%032x', $id), 'name' => 'zone-' . $id, 'account' => array('id' => 'account-a'));
+		}
+		$body = json_encode(array('success' => true, 'errors' => array(), 'result' => $rows), JSON_THROW_ON_ERROR);
+		$this->transport->queue(new Response(200, array(), $body));
+	}
+
+	public function testInventoryRetainsAllZonesAcrossPages(): void {
+		$this->queueZonePage(range(1, 50));
+		$this->queueZonePage(array(51));
+		$calls = 0;
+		$zones = $this->api->zones('account-a', 'fixture-token', function () use (&$calls): void {
+			$calls++;
+		});
+
+		$this->assertSame(2, $calls);
+		$this->assertCount(51, $zones);
+		$this->assertSame('zone-1', $zones[sprintf('%032x', 1)]);
+		$this->assertSame('zone-51', $zones[sprintf('%032x', 51)]);
+		$this->assertStringContainsString('page=2', $this->transport->requests()[1]->url());
+	}
+
+	public function testInventoryRejectsDuplicateZoneAcrossPages(): void {
+		$this->queueZonePage(range(1, 50));
+		$this->queueZonePage(array(1));
+		$this->expectException(ApiException::class);
+		$this->api->zones('account-a', 'fixture-token', function (): void {});
+	}
+
 	public function testCapabilityDenialNeverQueriesTheDataset(): void {
 		$this->settings(array('enabled' => false));
 		$this->assertNull($this->api->sample(str_repeat('a', 32), 'fixture-token', 1000, 1300, function (): void {}));

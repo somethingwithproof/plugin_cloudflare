@@ -498,6 +498,7 @@ final class AccountsPageHandlersTest extends IntegrationTestCase {
 	 * Cacti's shutdown handler, which disables the plugin.
 	 */
 	private function dropAccountsTable(): void {
+		$this->pdo->exec('DROP TABLE IF EXISTS plugin_cloudflare_zone_scan');
 		$this->pdo->exec('DROP TABLE IF EXISTS plugin_cloudflare_zones');
 		$this->pdo->exec('DROP TABLE IF EXISTS plugin_cloudflare_resources');
 		$this->pdo->exec('DROP TABLE IF EXISTS plugin_cloudflare_connectors');

@@ -24,6 +24,8 @@ use Somethingwithproof\Cloudflare\Storage\Migrations\M002Discovery;
 use Somethingwithproof\Cloudflare\Storage\Migrations\M003Metrics;
 use Somethingwithproof\Cloudflare\Storage\Migrations\M004Retirement;
 use Somethingwithproof\Cloudflare\Storage\Migrations\M005Analytics;
+use Somethingwithproof\Cloudflare\Storage\Migrations\M006ZoneScan;
+use Somethingwithproof\Cloudflare\Storage\Migrations\M007ZoneScanIdentity;
 use InvalidArgumentException;
 
 /** Migrator component for plugin_cloudflare. */
@@ -64,7 +66,7 @@ final class Migrator {
 	 * @return Migration[]
 	 */
 	public static function defaultMigrations(): array {
-		return array(new M001Foundation(), new M002Discovery(), new M003Metrics(), new M004Retirement(), new M005Analytics());
+		return array(new M001Foundation(), new M002Discovery(), new M003Metrics(), new M004Retirement(), new M005Analytics(), new M006ZoneScan(), new M007ZoneScanIdentity());
 	}
 
 	/**
@@ -155,6 +157,7 @@ final class Migrator {
 		}
 
 		$first = array(
+			'plugin_cloudflare_zone_scan',
 			'plugin_cloudflare_zones',
 			'plugin_cloudflare_resources',
 			'plugin_cloudflare_metric_mappings',

@@ -81,6 +81,60 @@ final class AnalyticsCollectorTest extends IntegrationTestCase {
 		}
 	}
 
+	public function testLargeInventoryResumesAndSamplesEveryZoneWithinTheRequestBudget(): void {
+		TestDatabase::skipIfUnavailable($this);
+		TestDatabase::reset();
+		$db = new Database(TestDatabase::pdo());
+		(new Migrator($db, Migrator::defaultMigrations()))->migrate();
+		$dir = sys_get_temp_dir() . '/cf-zone-test-' . bin2hex(random_bytes(6));
+		mkdir($dir, 0700);
+		$file = $dir . '/token';
+		file_put_contents($file, 'cfut_' . str_repeat('a', 40));
+		chmod($file, 0600);
+		$account = str_repeat('a', 32);
+		try {
+			$db->execute("INSERT INTO plugin_cloudflare_accounts (id, cf_account_id, name, token_source, token_file, enabled, collect_analytics, created_at, updated_at) VALUES (1, ?, 'account', 'file', ?, 1, 1, 1, 1)", array($account, $file));
+			$transport = new FakeTransport();
+			$clock = new FrozenClock();
+			$repo = new AccountRepository($db);
+			$collector = new AnalyticsCollector($db, $repo, new CredentialResolver($repo, null), new ZoneAnalytics(new CloudflareClient($transport, new RetryPolicy($clock, new RecordingSleeper(), 0))), $clock, function (): bool { return true; });
+
+			// Eighteen full pages require a nineteenth (empty) response to complete the listing.
+			for ($cycle = 0; $cycle < 118; $cycle++) {
+				$page = 1 + ($cycle % 19);
+				$zones = array();
+				if ($page < 19) {
+					for ($i = 0; $i < 50; $i++) {
+						$id = sprintf('%032x', ($page - 1) * 50 + $i + 1);
+						$zones[] = array('id' => $id, 'name' => $id . '.example', 'account' => array('id' => $account));
+					}
+				}
+				$transport->queue(function ($request) use ($page, $zones) {
+					parse_str((string) parse_url($request->url(), PHP_URL_QUERY), $query);
+					$this->assertSame($page, (int) $query['page']);
+					return new Response(200, array(), (string) json_encode(array('success' => true, 'errors' => array(), 'result' => $zones)));
+				});
+				if ($cycle >= 18) {
+					for ($i = 0; $i < 9; $i++) {
+						$transport->queue(new Response(200, array(), '{"data":{"viewer":{"zones":[{"settings":{"httpRequestsAdaptiveGroups":{"enabled":true,"maxDuration":86400,"notOlderThan":86400,"maxPageSize":1000,"maxNumberOfFields":40}}}]}},"errors":null}'));
+						$transport->queue(new Response(200, array(), '{"data":{"viewer":{"zones":[{"total":[{"count":600,"sum":{"edgeResponseBytes":9000},"avg":{"sampleInterval":1}}],"errors":[{"count":30}]}]}},"errors":null}'));
+					}
+				}
+				$before = count($transport->requests());
+				$collector->run(15, 20);
+				$job = $db->fetchRow("SELECT last_status, last_error_class FROM plugin_cloudflare_jobs WHERE job_type = 'analytics'");
+				$this->assertSame('partial', $job['last_status'], 'cycle ' . $cycle . ' ' . $job['last_error_class']);
+				$this->assertLessThanOrEqual(20, count($transport->requests()) - $before);
+				$clock->advance(300);
+			}
+			$this->assertSame(900, (int) $db->fetchCell("SELECT COUNT(*) FROM plugin_cloudflare_zones WHERE listed = 1 AND status = 'ok'"));
+		} finally {
+			unlink($file);
+			rmdir($dir);
+			TestDatabase::reset();
+		}
+	}
+
 	public function testExhaustedBudgetIsAPartialRetryNotAConfigFailure(): void {
 		TestDatabase::skipIfUnavailable($this);
 		TestDatabase::reset();

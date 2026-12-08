@@ -95,16 +95,9 @@ final class AnalyticsCollector {
 
 			try {
 				$token = $this->credentials->resolve($account->id());
-				$zones = $this->api->zones($account->cfAccountId(), $token, $budget);
-				$this->db->transactional(function () use ($account, $zones): void {
-					$this->db->execute('UPDATE plugin_cloudflare_zones SET listed = 0 WHERE account_id = ?', array($account->id()));
-
-					foreach ($zones as $id => $name) {
-						$this->db->execute('INSERT INTO plugin_cloudflare_zones (account_id, zone_id, name) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE name = VALUES(name), listed = 1', array($account->id(), $id, $name));
-					}
-				});
+				$listingComplete = $this->refreshZonePage($account->id(), $account->cfAccountId(), $token, $budget);
 				$rows = $this->db->fetchAll('SELECT zone_id FROM plugin_cloudflare_zones WHERE account_id = ? AND listed = 1 ORDER BY attempted_at, zone_id', array($account->id()));
-				$partial = false;
+				$partial = !$listingComplete;
 
 				foreach ($rows as $zone) {
 					if ($requests < 2 || $this->clock->now() >= $deadline || !($this->enabled)()) {
@@ -134,5 +127,42 @@ final class AnalyticsCollector {
 				$jobs->fail($lease, $class, JobRepository::nextRun($this->clock->now(), 300, $class, $retry, 1));
 			}
 		}
+	}
+
+	/** Advance enumeration one page, reserving the remaining requests for sampling. */
+	private function refreshZonePage(
+		int $accountId,
+		string $accountTag,
+		#[\SensitiveParameter]
+		string $token,
+		callable $budget
+	): bool {
+		$page = 1 + (int) $this->db->fetchCell('SELECT MAX(page_number) FROM plugin_cloudflare_zone_scan WHERE account_id = ?', array($accountId));
+		$zones = $this->api->zonePage($accountTag, $token, $page, $budget);
+		$complete = count($zones) < 50;
+
+		if ($page > 1 && $zones !== array()) {
+			$slots = implode(', ', array_fill(0, count($zones), '?'));
+			$repeated = $this->db->fetchCell("SELECT COUNT(*) FROM plugin_cloudflare_zone_scan WHERE account_id = ? AND zone_id IN ($slots)", array_merge(array($accountId), array_keys($zones)));
+			if ((int) $repeated > 0) {
+				// A shifting or repeated page cannot retire zones from the last complete snapshot.
+				$this->db->execute('DELETE FROM plugin_cloudflare_zone_scan WHERE account_id = ?', array($accountId));
+				throw new ApiException(ErrorClass::MALFORMED);
+			}
+		}
+
+		return $this->db->transactional(function () use ($accountId, $page, $zones, $complete): bool {
+			foreach ($zones as $id => $name) {
+				$this->db->execute('INSERT INTO plugin_cloudflare_zone_scan (account_id, zone_id, name, page_number) VALUES (?, ?, ?, ?)', array($accountId, $id, $name, $page));
+			}
+			if ($complete) {
+				$this->db->execute('UPDATE plugin_cloudflare_zones SET listed = 0 WHERE account_id = ?', array($accountId));
+				$this->db->execute('INSERT INTO plugin_cloudflare_zones (account_id, zone_id, name)
+					SELECT account_id, zone_id, name FROM plugin_cloudflare_zone_scan WHERE account_id = ?
+					ON DUPLICATE KEY UPDATE name = VALUES(name), listed = 1', array($accountId));
+				$this->db->execute('DELETE FROM plugin_cloudflare_zone_scan WHERE account_id = ?', array($accountId));
+			}
+			return $complete;
+		});
 	}
 }

@@ -286,7 +286,7 @@ final class SetupDatabaseTest extends IntegrationTestCase {
 		$this->assertTrue($this->tableExists('plugin_cloudflare_resources'));
 		$this->assertTrue($this->tableExists('plugin_cloudflare_metric_mappings'));
 		$this->assertSame(
-			'6',
+			'7',
 			(string) $this->pdo->query('SELECT MAX(version) FROM plugin_cloudflare_migrations')->fetchColumn()
 		);
 		$this->assertFileEquals(self::ROOT . '/templates/resource/cloudflare_tunnels.xml', $resource);
@@ -401,7 +401,7 @@ final class SetupDatabaseTest extends IntegrationTestCase {
 
 		$this->assertTrue(plugin_cloudflare_upgrade());
 		$this->assertTrue($this->tableExists('plugin_cloudflare_zones'));
-		$this->assertSame('6', (string) $this->pdo->query('SELECT MAX(version) FROM plugin_cloudflare_migrations')->fetchColumn());
+		$this->assertSame('7', (string) $this->pdo->query('SELECT MAX(version) FROM plugin_cloudflare_migrations')->fetchColumn());
 		$this->assertSame('Edge Primary', (string) $db->fetchCell('SELECT name FROM plugin_cloudflare_accounts WHERE id = ?', array($accountId)));
 		$this->assertSame('edge-nyc', (string) $db->fetchCell('SELECT name FROM plugin_cloudflare_tunnels WHERE account_id = ?', array($accountId)));
 

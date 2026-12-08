@@ -128,6 +128,53 @@ final class AnalyticsCollectorTest extends IntegrationTestCase {
 				$clock->advance(300);
 			}
 			$this->assertSame(900, (int) $db->fetchCell("SELECT COUNT(*) FROM plugin_cloudflare_zones WHERE listed = 1 AND status = 'ok'"));
+			// A replacement with multiple pages must not sample or expose its predecessor's zones.
+			$staged = (int) $db->fetchCell('SELECT COUNT(*) FROM plugin_cloudflare_zone_scan');
+			$this->assertGreaterThan(0, $staged);
+			$repo->update(1, array('cf_account_id' => $account, 'name' => 'renamed'));
+			$this->assertSame($staged, (int) $db->fetchCell('SELECT COUNT(*) FROM plugin_cloudflare_zone_scan'));
+			$this->assertSame(900, (int) $db->fetchCell('SELECT COUNT(*) FROM plugin_cloudflare_zones'));
+			$replacement = str_repeat('b', 32);
+			$repo->update(1, array('cf_account_id' => $replacement));
+			$this->assertSame(0, (int) $db->fetchCell('SELECT COUNT(*) FROM plugin_cloudflare_zones'));
+			$replacementZones = array();
+			for ($i = 1; $i <= 50; $i++) {
+				$replacementZones[] = array('id' => sprintf('%032x', 900 + $i), 'name' => 'replacement-' . $i, 'account' => array('id' => $replacement));
+			}
+			$transport->queue(function ($request) use ($replacementZones) {
+				parse_str((string) parse_url($request->url(), PHP_URL_QUERY), $query);
+				$this->assertSame(1, (int) $query['page']);
+				return new Response(200, array(), (string) json_encode(array('success' => true, 'errors' => array(), 'result' => $replacementZones)));
+			});
+			$before = count($transport->requests());
+			$collector->run(15, 20);
+			$this->assertSame($before + 1, count($transport->requests()));
+			$this->assertSame(50, (int) $db->fetchCell('SELECT COUNT(*) FROM plugin_cloudflare_zone_scan'));
+			$this->assertSame(0, (int) $db->fetchCell('SELECT COUNT(*) FROM plugin_cloudflare_zones'));
+
+			// A late listing from the previous account cannot publish or restore its staged zones.
+			$clock->advance(300);
+			$transport->queue(function () use ($repo) {
+				$repo->update(1, array('cf_account_id' => str_repeat('c', 32)));
+				return new Response(200, array(), '{"success":true,"errors":[],"result":[]}');
+			});
+			$collector->run(15, 1);
+			$this->assertSame('partial', $db->fetchCell("SELECT last_status FROM plugin_cloudflare_jobs WHERE job_type = 'analytics'"));
+			$this->assertSame(0, (int) $db->fetchCell('SELECT COUNT(*) FROM plugin_cloudflare_zones'));
+			$this->assertSame(0, (int) $db->fetchCell('SELECT COUNT(*) FROM plugin_cloudflare_zone_scan'));
+
+			// An in-flight sample must not attach to an identically named zone after the account changes.
+			$clock->advance(300);
+			$zone = array('id' => str_repeat('e', 32), 'name' => 'shared.example', 'account' => array('id' => str_repeat('c', 32)));
+			$transport->queue(new Response(200, array(), (string) json_encode(array('success' => true, 'errors' => array(), 'result' => array($zone)))));
+			$transport->queue(function () use ($repo, $db, $zone) {
+				$repo->update(1, array('cf_account_id' => str_repeat('d', 32)));
+				$db->execute('INSERT INTO plugin_cloudflare_zones (account_id, zone_id, name) VALUES (1, ?, ?)', array($zone['id'], $zone['name']));
+				return new Response(200, array(), '{"data":{"viewer":{"zones":[{"settings":{"httpRequestsAdaptiveGroups":{"enabled":false}}}]}},"errors":null}');
+			});
+			$collector->run(15, 20);
+			$this->assertSame('partial', $db->fetchCell("SELECT last_status FROM plugin_cloudflare_jobs WHERE job_type = 'analytics'"));
+			$this->assertSame('never', $db->fetchCell('SELECT status FROM plugin_cloudflare_zones WHERE zone_id = ?', array($zone['id'])));
 		} finally {
 			unlink($file);
 			rmdir($dir);

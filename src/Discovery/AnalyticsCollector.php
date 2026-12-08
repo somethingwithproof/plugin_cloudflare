@@ -99,6 +99,9 @@ final class AnalyticsCollector {
 				$rows = $this->db->fetchAll('SELECT zone_id FROM plugin_cloudflare_zones WHERE account_id = ? AND listed = 1 ORDER BY attempted_at, zone_id', array($account->id()));
 				$partial = !$listingComplete;
 
+				$scope = ' WHERE account_id = ? AND zone_id = ? AND listed = 1
+					AND EXISTS (SELECT 1 FROM plugin_cloudflare_accounts a WHERE a.id = plugin_cloudflare_zones.account_id AND a.cf_account_id = ?)';
+
 				foreach ($rows as $zone) {
 					if ($requests < 2 || $this->clock->now() >= $deadline || !($this->enabled)()) {
 						$partial = true;
@@ -109,9 +112,16 @@ final class AnalyticsCollector {
 					$now = $this->clock->now();
 					// Read a complete five-minute UTC window ending two minutes ago.
 					$end = (int) (floor(($now - 120) / 300) * 300);
-					$this->db->execute("UPDATE plugin_cloudflare_zones SET status = 'failed', attempted_at = ? WHERE account_id = ? AND zone_id = ?", array($now, $account->id(), $zone['zone_id']));
+					$identity = array($account->id(), $zone['zone_id'], $account->cfAccountId());
+					$updated = $this->db->execute("UPDATE plugin_cloudflare_zones SET status = 'failed', attempted_at = ?" . $scope, array_merge(array($now), $identity));
+					if ($updated === 0 && !$this->db->fetchCell('SELECT 1 FROM plugin_cloudflare_zones' . $scope, $identity)) {
+						throw new AnalyticsBudgetExhausted('account or zone changed before sampling');
+					}
 					$sample = $this->api->sample((string) $zone['zone_id'], $token, $end - 300, $end, $budget);
-					$this->db->execute('UPDATE plugin_cloudflare_zones SET status = ?, sampled_at = ?, window_start = ?, window_end = ?, requests = ?, bytes = ?, errors = ?, sample_interval = ? WHERE account_id = ? AND zone_id = ?', array($sample === null ? 'unsupported' : 'ok', $sample === null ? null : $now, $end - 300, $end, $sample['requests'] ?? null, $sample['bytes'] ?? null, $sample['errors'] ?? null, $sample['sample_interval'] ?? null, $account->id(), $zone['zone_id']));
+					$values = array($sample === null ? 'unsupported' : 'ok', $sample === null ? null : $now, $end - 300, $end, $sample['requests'] ?? null, $sample['bytes'] ?? null, $sample['errors'] ?? null, $sample['sample_interval'] ?? null);
+					if ($this->db->execute('UPDATE plugin_cloudflare_zones SET status = ?, sampled_at = ?, window_start = ?, window_end = ?, requests = ?, bytes = ?, errors = ?, sample_interval = ?' . $scope, array_merge($values, $identity)) === 0) {
+						throw new AnalyticsBudgetExhausted('account or zone changed while sampling');
+					}
 				}
 
 				if ($partial) {
@@ -137,23 +147,29 @@ final class AnalyticsCollector {
 		string $token,
 		callable $budget
 	): bool {
-		$page = 1 + (int) $this->db->fetchCell('SELECT MAX(page_number) FROM plugin_cloudflare_zone_scan WHERE account_id = ?', array($accountId));
+		$page = 1 + (int) $this->db->fetchCell('SELECT MAX(page_number) FROM plugin_cloudflare_zone_scan WHERE account_id = ? AND cf_account_id = ?', array($accountId, $accountTag));
 		$zones = $this->api->zonePage($accountTag, $token, $page, $budget);
 		$complete = count($zones) < 50;
 
 		if ($page > 1 && $zones !== array()) {
 			$slots = implode(', ', array_fill(0, count($zones), '?'));
-			$repeated = $this->db->fetchCell("SELECT COUNT(*) FROM plugin_cloudflare_zone_scan WHERE account_id = ? AND zone_id IN ($slots)", array_merge(array($accountId), array_keys($zones)));
+			$repeated = $this->db->fetchCell("SELECT COUNT(*) FROM plugin_cloudflare_zone_scan WHERE account_id = ? AND cf_account_id = ? AND zone_id IN ($slots)", array_merge(array($accountId, $accountTag), array_keys($zones)));
 			if ((int) $repeated > 0) {
 				// A shifting or repeated page cannot retire zones from the last complete snapshot.
-				$this->db->execute('DELETE FROM plugin_cloudflare_zone_scan WHERE account_id = ?', array($accountId));
+				$this->db->execute('DELETE FROM plugin_cloudflare_zone_scan WHERE account_id = ? AND cf_account_id = ?', array($accountId, $accountTag));
 				throw new ApiException(ErrorClass::MALFORMED);
 			}
 		}
 
-		return $this->db->transactional(function () use ($accountId, $page, $zones, $complete): bool {
+		return $this->db->transactional(function () use ($accountId, $accountTag, $page, $zones, $complete): bool {
+			// An account can be reassigned while the request is in flight.
+			$current = $this->db->fetchCell('SELECT cf_account_id FROM plugin_cloudflare_accounts WHERE id = ? FOR UPDATE', array($accountId));
+			if ($current !== $accountTag) {
+				throw new AnalyticsBudgetExhausted('account changed during zone listing');
+			}
+			$this->db->execute('DELETE FROM plugin_cloudflare_zone_scan WHERE account_id = ? AND (cf_account_id IS NULL OR cf_account_id <> ?)', array($accountId, $accountTag));
 			foreach ($zones as $id => $name) {
-				$this->db->execute('INSERT INTO plugin_cloudflare_zone_scan (account_id, zone_id, name, page_number) VALUES (?, ?, ?, ?)', array($accountId, $id, $name, $page));
+				$this->db->execute('INSERT INTO plugin_cloudflare_zone_scan (account_id, cf_account_id, zone_id, name, page_number) VALUES (?, ?, ?, ?, ?)', array($accountId, $accountTag, $id, $name, $page));
 			}
 			if ($complete) {
 				$this->db->execute('UPDATE plugin_cloudflare_zones SET listed = 0 WHERE account_id = ?', array($accountId));

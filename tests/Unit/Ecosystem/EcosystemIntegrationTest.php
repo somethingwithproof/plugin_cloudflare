@@ -678,7 +678,7 @@ final class EcosystemIntegrationTest extends TestCase {
 		// Zero cross-plugin PHP imports in src/ and includes/
 		foreach (array($root . '/src/Ecosystem/DoctorDebugInfo.php', $root . '/src/Ecosystem/ApiResourcesProvider.php', $root . '/includes/ecosystem.php', $root . '/setup.php') as $file) {
 			$src = (string) file_get_contents($file);
-			$this->assertDoesNotMatchRegularExpression('/\b(use|require|include)\b[^\n;]*(plugin_doctor|plugin_rest|plugin_api|CactiDoctor|CactiApi)/i', $src, $file);
+			$this->assertDoesNotMatchRegularExpression('/\b(use|(?:require|include)(?:_once)?)\b[^\n;]*(plugin_doctor|plugin_rest|plugin_api|CactiDoctor|CactiApi)/i', $src, $file);
 		}
 	}
 }

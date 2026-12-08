@@ -25,6 +25,7 @@ use Somethingwithproof\Cloudflare\Storage\Migrations\M003Metrics;
 use Somethingwithproof\Cloudflare\Storage\Migrations\M004Retirement;
 use Somethingwithproof\Cloudflare\Storage\Migrations\M005Analytics;
 use Somethingwithproof\Cloudflare\Storage\Migrations\M006ZoneScan;
+use Somethingwithproof\Cloudflare\Storage\Migrations\M007ZoneScanIdentity;
 use InvalidArgumentException;
 
 /** Migrator component for plugin_cloudflare. */
@@ -65,7 +66,7 @@ final class Migrator {
 	 * @return Migration[]
 	 */
 	public static function defaultMigrations(): array {
-		return array(new M001Foundation(), new M002Discovery(), new M003Metrics(), new M004Retirement(), new M005Analytics(), new M006ZoneScan());
+		return array(new M001Foundation(), new M002Discovery(), new M003Metrics(), new M004Retirement(), new M005Analytics(), new M006ZoneScan(), new M007ZoneScanIdentity());
 	}
 
 	/**

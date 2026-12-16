@@ -34,3 +34,4 @@
 /.php-cs-fixer.cacti.php export-ignore
 /behat.yml.dist export-ignore
 /sonar-project.properties export-ignore
+/locales/build_gettext.sh export-ignore
